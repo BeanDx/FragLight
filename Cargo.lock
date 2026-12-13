@@ -745,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "clipforge-core"
-version = "0.24.0"
+version = "0.24.1"
 dependencies = [
  "base64 0.22.1",
  "bzip2",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "clipforge-native"
-version = "0.24.0"
+version = "0.24.1"
 dependencies = [
  "arboard",
  "bytemuck",

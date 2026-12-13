@@ -1,6 +1,6 @@
 [package]
 name = "clipforge-native"
-version = "0.24.0"
+version = "0.24.1"
 edition = "2024"
 
 # core/ is the shared backend (game data, history, Steam), no UI
