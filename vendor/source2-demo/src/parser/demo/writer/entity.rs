@@ -334,7 +334,7 @@ where
             let fp = serializer.get_path(&name).map_err(|_| {
                 ParserError::IoError(format!("cannot add unknown field {name}"))
             })?;
-            added_fields.retain(|(other, _)| *other != fp);
+            added_fields.retain(|(other, _)| !other.same_field(&fp));
             added_fields.push((fp, value));
         }
 
@@ -356,7 +356,7 @@ where
             // the whole field list of this entity gets re-encoded, sorted like the engine sends it
             let mut fields: Vec<(FieldPath, BlockValue)> = Vec::new();
             for (field, replacement) in decoded_fields.iter().zip(replaced) {
-                if added_fields.iter().any(|(fp, _)| *fp == field.fp) {
+                if added_fields.iter().any(|(fp, _)| fp.same_field(&field.fp)) {
                     continue;
                 }
                 let value = match replacement {

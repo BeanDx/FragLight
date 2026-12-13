@@ -15,6 +15,13 @@ impl Default for FieldPath {
 }
 
 impl FieldPath {
+    /// The same field: compares only the used part of the path. Slots past `last` keep
+    /// leftovers of earlier paths (after `pop`), so the derived `==` can tell one field apart from itself.
+    #[inline]
+    pub(crate) fn same_field(&self, other: &FieldPath) -> bool {
+        self.path[..=self.last] == other.path[..=other.last]
+    }
+
     #[inline]
     pub(crate) fn push(&mut self, val: u16) {
         self.last += 1;

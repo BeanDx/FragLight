@@ -109,24 +109,33 @@ pub struct KnifePlan {
 // m_hModel, a hash of the model path: MurmurHash64B with seed 0xEDABCDEF of
 // "weapons/models/knife/<folder>/weapon_<folder>.vmdl" (checked against every knife in the test demo).
 const MODEL_FIELD: &str = "CBodyComponent.m_skeletonInstance.m_modelState.m_hModel";
-const KNIFE_MODELS: &[(u16, &str)] = &[
-    (42, "knife_default_ct"), (59, "knife_default_t"), (500, "knife_bayonet"), (503, "knife_css"),
-    (505, "knife_flip"), (506, "knife_gut"), (507, "knife_karambit"), (508, "knife_m9"),
-    (509, "knife_tactical"), (512, "knife_falchion"), (514, "knife_bowie"), (515, "knife_butterfly"),
-    (516, "knife_push"), (517, "knife_cord"), (518, "knife_canis"), (519, "knife_ursus"),
-    (520, "knife_navaja"), (521, "knife_outdoor"), (522, "knife_stiletto"), (523, "knife_talon"),
-    (525, "knife_skeleton"), (526, "knife_kukri"),
+// (item index, model folder, item class name)
+const KNIFE_MODELS: &[(u16, &str, &str)] = &[
+    (42, "knife_default_ct", "weapon_knife"), (59, "knife_default_t", "weapon_knife_t"),
+    (500, "knife_bayonet", "weapon_bayonet"), (503, "knife_css", "weapon_knife_css"),
+    (505, "knife_flip", "weapon_knife_flip"), (506, "knife_gut", "weapon_knife_gut"),
+    (507, "knife_karambit", "weapon_knife_karambit"), (508, "knife_m9", "weapon_knife_m9_bayonet"),
+    (509, "knife_tactical", "weapon_knife_tactical"), (512, "knife_falchion", "weapon_knife_falchion"),
+    (514, "knife_bowie", "weapon_knife_survival_bowie"), (515, "knife_butterfly", "weapon_knife_butterfly"),
+    (516, "knife_push", "weapon_knife_push"), (517, "knife_cord", "weapon_knife_cord"),
+    (518, "knife_canis", "weapon_knife_canis"), (519, "knife_ursus", "weapon_knife_ursus"),
+    (520, "knife_navaja", "weapon_knife_gypsy_jackknife"), (521, "knife_outdoor", "weapon_knife_outdoor"),
+    (522, "knife_stiletto", "weapon_knife_stiletto"), (523, "knife_talon", "weapon_knife_widowmaker"),
+    (525, "knife_skeleton", "weapon_knife_skeleton"), (526, "knife_kukri", "weapon_knife_kukri"),
 ];
 
-// m_nSubclassID picks the weapon description (vdata) and the animation graph.
-// It's the CUtlStringToken of the item index: MurmurHash2 with seed 0x31415926 of the string "515".
+// m_nSubclassID picks the weapon description (vdata): without the right one the client keeps the
+// model but draws no finish and shows no skin name. It's the CUtlStringToken of the item class
+// name: MurmurHash2 with seed 0x31415926 of "weapon_knife_butterfly" (checked against every
+// knife in a FACEIT demo: default CT/T, Flip, Huntsman, Falchion, Butterfly, Talon).
 //
 // The game loads a new knife model synchronously only while loading the demo. A knife created
 // mid-game with a model that isn't loaded yet ends up without its finish. That's why every knife
 // of the player over the whole demo gets swapped: the very first one, created on load, pulls the model in.
 const SUBCLASS_FIELD: &str = "m_nSubclassID";
-fn subclass_token(def: u16) -> u32 {
-    murmur2(def.to_string().as_bytes(), 0x31415926)
+fn subclass_token(def: u16) -> Option<u32> {
+    let class = KNIFE_MODELS.iter().find(|k| k.0 == def)?.2;
+    Some(murmur2(class.as_bytes(), 0x31415926))
 }
 
 fn murmur2(data: &[u8], seed: u32) -> u32 {
@@ -149,7 +158,7 @@ fn murmur2(data: &[u8], seed: u32) -> u32 {
 }
 
 fn knife_model_hash(def: u16) -> Option<u64> {
-    let dir = KNIFE_MODELS.iter().find(|(d, _)| *d == def)?.1;
+    let dir = KNIFE_MODELS.iter().find(|k| k.0 == def)?.1;
     Some(murmur64b(format!("weapons/models/knife/{dir}/weapon_{dir}.vmdl").as_bytes(), 0xEDABCDEF))
 }
 
@@ -254,7 +263,9 @@ fn pawn_index(ctx: &Context, steamid: u64) -> Option<u32> {
 
 fn read_finish(e: &Entity, attrs: &str) -> Option<Finish> {
     let (mut paint, mut seed, mut wear) = (None, 0.0, 0.0);
-    for i in 0..32 {
+    // slots past the vector size are leftovers (from the class baseline: another player's skin)
+    let count = prop_u32(e, attrs.trim_end_matches('.')).unwrap_or(32).min(32);
+    for i in 0..count {
         let Some(def) = prop_u32(e, &format!("{attrs}{i:04}.m_iAttributeDefinitionIndex")) else { break };
         let raw = e.get_property(&format!("{attrs}{i:04}.m_iRawValue32")).ok().and_then(as_f32).unwrap_or(0.0);
         match def as u16 {
@@ -414,7 +425,7 @@ const ANIM_TABLE: &str = "AnimAssetData";
 const KNIFE_SKELETON_VALUE: &[u8] = b"\x01\x00\x00\x00\x03\x00\x00\x00weapon\0weapon_offset\0econ\0\0\0\0\0\0";
 
 fn knife_skeleton_key(def: u16) -> Option<String> {
-    let dir = KNIFE_MODELS.iter().find(|(d, _)| *d == def)?.1;
+    let dir = KNIFE_MODELS.iter().find(|k| k.0 == def)?.1;
     Some(format!("animation/skeletons/weapons/{dir}.vnmskel"))
 }
 
@@ -552,7 +563,7 @@ impl DemoRewriter for Painter {
                 swap.map(FieldValue::Unsigned16)
             }
             else if is_model { swap.and_then(knife_model_hash).map(FieldValue::Unsigned64) }
-            else if is_sub { swap.map(|d| FieldValue::Unsigned32(subclass_token(d))) }
+            else if is_sub { swap.and_then(subclass_token).map(FieldValue::Unsigned32) }
             else { Self::finish_field(e, ITEM_ATTRS, rest?, f.as_ref()?) }
         };
         if out.is_some() { self.changed += 1; }
@@ -586,7 +597,8 @@ impl Painter {
         if !self.is_mine(e) { return Vec::new(); }
         let mut out = Vec::new();
         if let Some(d) = swap {
-            let mut want = vec![(ITEM_DEF, FieldValue::Unsigned16(d)), (SUBCLASS_FIELD, FieldValue::Unsigned32(subclass_token(d)))];
+            let mut want = vec![(ITEM_DEF, FieldValue::Unsigned16(d))];
+            if let Some(t) = subclass_token(d) { want.push((SUBCLASS_FIELD, FieldValue::Unsigned32(t))); }
             if let Some(h) = knife_model_hash(d) { want.push((MODEL_FIELD, FieldValue::Unsigned64(h))); }
             for (name, v) in want {
                 if e.get_property(name).ok() != Some(&v) { out.push((name.to_string(), v)); }
@@ -695,6 +707,15 @@ mod tests {
     const DEMO: &str = "C:/Program Files (x86)/Steam/steamapps/common/Counter-Strike Global Offensive/game/csgo/replays/1-400c4463-8b99-475b-b8c3-099dce1fa881-1-1.dem";
     const PLAYER: u64 = 76561199865595878;
 
+    // m_nSubclassID of real knives in a FACEIT demo
+    #[test]
+    fn knife_subclass_tokens() {
+        let real = [(42, 2923023425), (59, 609768950), (505, 3137574004), (509, 2663040531), (512, 3741287516), (515, 4104966097), (523, 3449872773)];
+        for (def, token) in real {
+            assert_eq!(subclass_token(def), Some(token), "knife {def}");
+        }
+    }
+
     #[derive(Default)]
     struct KnifeCheck {
         knives: Vec<(u16, Option<Finish>)>,
@@ -744,7 +765,7 @@ mod tests {
         let (after, models, ids) = big_stack(move || Ok(parse_knives(&out_s))).unwrap();
         assert!(!ids.contains(&0), "a knife kept item ID 0");
         // the T knife's index and model equal the CKnife baseline and aren't sent: added too
-        assert_eq!(models, HashSet::from([(knife_model_hash(508).unwrap(), subclass_token(508))]));
+        assert_eq!(models, HashSet::from([(knife_model_hash(508).unwrap(), subclass_token(508).unwrap())]));
         let _ = std::fs::remove_file(&out);
         assert_eq!(after.len(), before.len());
         for (def, f) in after {
