@@ -22,6 +22,8 @@ pub struct Fx {
     pub kill_flash: bool,
     pub flash_color: String,
     pub hs_zoom: bool,
+    /// edit pack: shake on shots, punch-in and glitch on kills, cinema bars, color grade with glow
+    pub edit_fx: bool,
     pub rtx: bool,
     pub ultra: bool,
     pub potato: bool,
@@ -44,6 +46,7 @@ impl Default for Fx {
             kill_flash: false,
             flash_color: "pink".into(),
             hs_zoom: false,
+            edit_fx: false,
             rtx: false,
             ultra: false,
             potato: false,

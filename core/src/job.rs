@@ -153,6 +153,7 @@ fn split_gaps(c: &Clip, group: u32) -> Vec<Part> {
             k.raw_ticks = k.kill_ticks.clone();
             k.victims = mine.iter().map(|p| p.1.clone().unwrap_or_default()).collect();
             k.hs_ticks = c.hs_ticks.iter().copied().filter(|t| *t >= start && *t <= end).collect();
+            k.shot_ticks = c.shot_ticks.iter().copied().filter(|t| *t >= start && *t <= end).collect();
             Part { c: k, group: Some(group), part, parts: n }
         })
         .collect()
@@ -201,6 +202,7 @@ fn clips(inp: &Input) -> Result<(Vec<Value>, Vec<usize>), String> {
                     "killTicks": c.kill_ticks,
                     "hits": hits,
                     "hsTicks": c.hs_ticks,
+                    "shotTicks": c.shot_ticks,
                 });
                 if let Some(g) = pt.group {
                     j["group"] = json!(g);
@@ -219,6 +221,15 @@ fn clips(inp: &Input) -> Result<(Vec<Value>, Vec<usize>), String> {
                         }
                         if to - from >= 64 {
                             j["tail"] = json!({ "from": from, "to": to });
+                        }
+                    }
+                }
+                // edit pack: the moment's last kill once more from a third-person camera (the shot is picked in start())
+                if cs.fx.edit_fx && pt.part + 1 == pt.parts {
+                    let raw = if c.raw_ticks.is_empty() { &c.kill_ticks } else { &c.raw_ticks };
+                    if let Some((k, &kill)) = raw.iter().enumerate().max_by_key(|p| *p.1) {
+                        if let Some(v) = c.victims.get(k).filter(|v| !v.is_empty()) {
+                            j["insertReq"] = json!({ "kill": kill, "victim": v });
                         }
                     }
                 }
@@ -338,6 +349,7 @@ impl Input {
             "hud": fx.hud, "keys": fx.keys,
             "stamp": stamp, "music": null, "reuseLast": false,
             "killFlash": fx.kill_flash, "flashColor": fx.flash_color, "hsZoom": fx.hs_zoom,
+            "editFx": fx.edit_fx,
             "startKey": self.start_key,
             "stretch": cs.stretch && cs.aspect == "4:3",
             "merge": cs.merge.on, "keepParts": cs.merge.keep,
@@ -447,6 +459,33 @@ pub fn start(inp: Input, sink: Sink, stage: &dyn Fn(String), stop: &AtomicBool) 
                 if let Some(xml) = data.get(k).and_then(|d| tail_path(d, from, to, inp.clip.fov as f64)) {
                     clips[i]["tail"]["xml"] = json!(xml);
                 }
+            }
+        }
+    }
+
+    // edit pack inserts: a camera next to the players at the last kill, checked against the map geometry.
+    // Without the map (not exported yet and the export failed) or a fitting shot the clip just has no insert.
+    let reqs: Vec<usize> = (0..clips.len()).filter(|&i| clips[i]["insertReq"].is_object()).collect();
+    if !reqs.is_empty() {
+        let mut meshes: std::collections::HashMap<String, Option<crate::scene3d::MapMesh>> = std::collections::HashMap::new();
+        for (n_ins, &i) in reqs.iter().enumerate() {
+            stopped()?;
+            stage(t!("third-person shots {i}/{n}...", i = n_ins + 1, n = reqs.len()));
+            let so = &inp.sources[src[i]];
+            let map = crate::archive::demo_map(std::path::Path::new(&so.demo));
+            let mesh = meshes.entry(map.clone()).or_insert_with(|| {
+                let file = crate::scene3d::map_file(&inp.cs2, &map, &|st| stage(st.to_string())).ok()?;
+                crate::scene3d::load_map(&file).ok()
+            });
+            let Some(mesh) = mesh.as_ref() else { continue };
+            let kill = clips[i]["insertReq"]["kill"].as_i64().unwrap_or(0);
+            let victim = clips[i]["insertReq"]["victim"].as_str().unwrap_or("").to_string();
+            let Ok(data) = crate::scene3d::players(&so.demo, kill - 128, kill + 128, &so.player) else { continue };
+            let Some((lo, hi)) = crate::cinecam::bounds(&data, &[&so.player, &victim], kill) else { continue };
+            let area = crate::cinecam::Area::new(mesh, lo, hi);
+            if let Some((xml, _)) = crate::cinecam::plan(&data, &area, kill, &so.player, &victim, n_ins) {
+                let (from, to) = (kill - crate::cinecam::BEFORE, kill + crate::cinecam::AFTER);
+                clips[i]["inserts"] = json!([{ "kill": kill, "from": from, "to": to, "xml": xml }]);
             }
         }
     }

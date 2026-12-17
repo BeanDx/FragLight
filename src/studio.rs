@@ -48,6 +48,7 @@ pub enum FxFlag {
     ReplayMark,
     ReplayVoice,
     VoiceTail,
+    EditFx,
 }
 
 impl FxFlag {
@@ -64,6 +65,7 @@ impl FxFlag {
             FxFlag::ReplayMark => f.replay_mark,
             FxFlag::ReplayVoice => f.replay_voice,
             FxFlag::VoiceTail => f.voice_tail,
+            FxFlag::EditFx => f.edit_fx,
         }
     }
     fn set(self, f: &mut clip::Fx, v: bool) {
@@ -79,6 +81,7 @@ impl FxFlag {
             FxFlag::ReplayMark => &mut f.replay_mark,
             FxFlag::ReplayVoice => &mut f.replay_voice,
             FxFlag::VoiceTail => &mut f.voice_tail,
+            FxFlag::EditFx => &mut f.edit_fx,
         } = v;
     }
     fn sw(self) -> u8 {
@@ -293,6 +296,7 @@ impl App {
                         (fx.damage, t!("damage")),
                         (fx.kill_flash, t!("flash")),
                         (fx.hs_zoom, t!("HS zoom")),
+                        (fx.edit_fx, t!("edit pack")),
                         (fx.xray, "x-ray"),
                         (fx.hud != "full", hud),
                         (fx.keys, t!("keys")),
@@ -649,6 +653,7 @@ impl App {
         .spacing(10);
         let right = column![
             self.fx_switch(FxFlag::HsZoom, t!("Headshot zoom"), t!("The shot punches in on the target for half a second on a headshot kill")),
+            self.fx_switch(FxFlag::EditFx, t!("Edit pack"), t!("Last kill replayed from the side in slow-mo, shake on shots, punch-in, cinema bars, cold grade")),
             self.fx_switch(FxFlag::Xray, "X-ray", t!("Player outlines through walls · spec_show_xray")),
             self.fx_switch(FxFlag::HideDemoUi, t!("Hide demo panel"), t!("Close demoui before recording")),
         ]

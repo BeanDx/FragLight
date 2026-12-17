@@ -28,6 +28,9 @@ pub struct Clip {
     pub raw_ticks: Vec<i64>,
     pub victims: Vec<String>,
     pub hs_ticks: Vec<i64>,
+    /// the player's gun shots inside the clip (shake on shots)
+    #[serde(default)]
+    pub shot_ticks: Vec<i64>,
     pub ends_round: bool,
     pub respawn: Option<i64>,
     pub next_start: Option<i64>,
@@ -533,6 +536,7 @@ pub fn build_moments(raw: &Value, before: f64, after: f64) -> Vec<Clip> {
                 raw_ticks: ticks.clone(),
                 victims: ks.iter().map(|k| k.victim.clone()).collect(),
                 hs_ticks: ks.iter().filter(|k| k.hs).map(|k| k.tick).collect(),
+                shot_ticks: vec![],
                 ends_round: ks.last().is_some_and(|k| k.left == Some(0)) || clutch_won || m.defuse.is_some(),
                 respawn: respawns.iter().copied().find(|t| (*t as f64) > to && next_start.is_none_or(|n| *t < n)),
                 next_start,
@@ -624,7 +628,16 @@ pub fn from_raw(path: &str, raw: &Value, before: f64, after: f64) -> Parsed {
         v.sort_by_key(|c| c.start);
         v
     };
+    // gun shots by player: weapon_fire is [tick, steamid, gun]; old caches have no third field
+    let mut fires: HashMap<String, Vec<i64>> = HashMap::new();
+    for f in arr(&raw["fires"]) {
+        if f[2].as_i64().unwrap_or(1) != 0 {
+            fires.entry(sid(&f[1])).or_default().push(int(&f[0]));
+        }
+    }
     for c in &mut clips {
+        c.shot_ticks = fires.get(&c.steamid).map(|v| v.iter().copied().filter(|t| (c.start..=c.end).contains(t)).collect()).unwrap_or_default();
+        c.shot_ticks.sort();
         c.slot = slot_of.get(c.steamid.as_str()).copied();
         if c.name.is_empty() {
             c.name = name_of.get(c.steamid.as_str()).map(|s| s.to_string()).unwrap_or_default();

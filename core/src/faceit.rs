@@ -207,6 +207,28 @@ fn downloads_dir() -> PathBuf {
         .unwrap_or_else(|| Path::new(&home).join("Downloads"))
 }
 
+// Every folder a browser may save to: the system one plus the download folder set in each
+// Chromium browser profile (people often point it to another drive)
+fn download_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![downloads_dir()];
+    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    for b in [r"Google\Chrome", r"Microsoft\Edge", r"BraveSoftware\Brave-Browser", r"Chromium", r"Vivaldi", r"Opera Software\Opera Stable"] {
+        let root = Path::new(&local).join(b).join("User Data");
+        let Ok(rd) = fs::read_dir(&root) else { continue };
+        for prof in rd.flatten() {
+            let n = prof.file_name().to_string_lossy().into_owned();
+            if n != "Default" && !n.starts_with("Profile ") { continue; }
+            let Ok(txt) = fs::read_to_string(prof.path().join("Preferences")) else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
+            if let Some(d) = v["download"]["default_directory"].as_str() {
+                let p = PathBuf::from(d);
+                if p.is_dir() && !dirs.contains(&p) { dirs.push(p); }
+            }
+        }
+    }
+    dirs
+}
+
 fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
 fn mtime(p: &Path) -> u64 {
     fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
@@ -268,7 +290,8 @@ pub fn faceit_import(cs2: String) -> Result<Vec<Imported>, String> {
     let now = now_ms();
     let mut out = vec![];
     let mut errs = vec![];
-    for e in fs::read_dir(downloads_dir()).map_err(|e| e.to_string())?.flatten() {
+    let entries: Vec<_> = download_dirs().into_iter().filter_map(|d| fs::read_dir(d).ok()).flat_map(|r| r.flatten()).collect();
+    for e in entries {
         // files only: the unpacker may have left a folder with the demo's name
         if !e.file_type().is_ok_and(|t| t.is_file()) { continue; }
         let p = e.path();

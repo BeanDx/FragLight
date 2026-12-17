@@ -18,9 +18,10 @@ try {
   // Попадания — для оверлея цифр урона. Если событие не распарсилось, просто без них.
   let hurts = [];
   try { hurts = parseEvent(file, "player_hurt", [], []); } catch {}
-  // выстрелы — [тик, steamid]: тап это или спрей (эдит берёт тапы в голову, src/features/edit/montage.js)
+  // выстрелы — [тик, steamid, 1 если огнестрел]: тап это или спрей, тряска кадра на выстрелах
+  const NOT_GUN = /knife|bayonet|grenade|flashbang|smoke|molotov|incgrenade|decoy|c4|healthshot|melee/i;
   let fires = [];
-  try { fires = parseEvent(file, "weapon_fire", [], []).map((e) => [e.tick, String(e.user_steamid)]); } catch {}
+  try { fires = parseEvent(file, "weapon_fire", [], []).map((e) => [e.tick, String(e.user_steamid), NOT_GUN.test(e.weapon || "") ? 0 : 1]); } catch {}
 
   // Контекст раундов для «умной» оценки моментов (src/moments.js): кто за какую сторону и с какой
   // экипировкой начал раунд, счёт команды игрока — по нему видно, кто выиграл раунд (и клатч).

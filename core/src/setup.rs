@@ -45,6 +45,7 @@ pub fn test_source(path: &str) -> Result<Source, String> {
     c.kill_ticks = vec![k];
     c.raw_ticks.retain(|t| (c.start..=c.end).contains(t));
     c.hs_ticks.retain(|t| *t == k);
+    c.shot_ticks.retain(|t| (c.start..=c.end).contains(t));
     Ok(Source {
         demo: p.path.clone(),
         player: c.steamid.clone(),

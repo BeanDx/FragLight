@@ -7,6 +7,7 @@ pub mod archive;
 pub mod badges;
 pub mod bodycam;
 pub mod card;
+pub mod cinecam;
 pub mod clip;
 pub mod demo;
 pub mod ffmpeg;

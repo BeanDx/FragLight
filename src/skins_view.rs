@@ -20,6 +20,7 @@ const HV_APPLY: u32 = 901;
 const HV_X: u32 = 902;
 const HV_SCAN: u32 = 903;
 const HV_ALL: u32 = 904;
+const HV_ALL_SKINS: u32 = 905;
 const HV_TGT: u32 = 3000; // +i
 
 /// What the picker is changing
@@ -50,6 +51,7 @@ pub enum SkMsg {
     Target(String),
     /// the current knife choice goes to every demo of the render
     KnifeAll,
+    SkinsAll,
 }
 
 pub struct Picker {
@@ -367,12 +369,23 @@ impl App {
                 return self.sk_sync();
             }
             SkMsg::KnifeAll => {
-                let Some(knife) = self.sk.choice.knife else { return Task::none() };
+                let (knife, gloves) = (self.sk.choice.knife, self.sk.choice.gloves);
+                if knife.is_none() && gloves.is_none() { return Task::none() }
                 let cur = self.sk_keys().map(|k| k.2);
                 for t in self.sk_targets().into_iter().filter(|t| Some(t.key()) != cur) {
                     let mut c = skincat::choice(&t.path, &t.player);
-                    c.knife = Some(knife);
+                    if knife.is_some() { c.knife = knife; }
+                    if gloves.is_some() { c.gloves = gloves; }
                     let _ = skincat::save_choice(&t.path, &t.player, &c);
+                }
+                self.sk_recount();
+            }
+            SkMsg::SkinsAll => {
+                let src = self.sk.choice.clone();
+                if src.is_empty() { return Task::none() }
+                let cur = self.sk_keys().map(|k| k.2);
+                for t in self.sk_targets().into_iter().filter(|t| Some(t.key()) != cur) {
+                    let _ = skincat::save_choice(&t.path, &t.player, &src);
                 }
                 self.sk_recount();
             }
@@ -506,9 +519,14 @@ impl App {
                 text(t!("Skins are kept for each demo of the render. Pick a demo:")).size(12.5).color(col(DIM)),
                 iced::widget::scrollable(chips).direction(iced::widget::scrollable::Direction::Horizontal(iced::widget::scrollable::Scrollbar::new().width(4).scroller_width(4))),
             ].spacing(8));
-            if self.sk.choice.knife.is_some() {
-                body = body.push(row![self.sk_chip(H::Sk(HV_ALL), t!("This knife in every demo of the render"), true, Msg::Skin(SkMsg::KnifeAll))]);
+            let mut all = row![].spacing(8);
+            if self.sk.choice.knife.is_some() || self.sk.choice.gloves.is_some() {
+                all = all.push(self.sk_chip(H::Sk(HV_ALL), t!("Knife and gloves in every demo of the render"), true, Msg::Skin(SkMsg::KnifeAll)));
             }
+            if !self.sk.choice.is_empty() {
+                all = all.push(self.sk_chip(H::Sk(HV_ALL_SKINS), t!("All skins in every demo of the render"), true, Msg::Skin(SkMsg::SkinsAll)));
+            }
+            body = body.push(all);
         }
         let busy = self.sk.scanning.is_some();
         match (self.sk_scan(), &self.sk.cat) {
