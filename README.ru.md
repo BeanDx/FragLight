@@ -18,9 +18,9 @@
 
 <br>
 
-<p align="center"><img src="docs/screenshots/native-match3d-ru.webp" alt="Весь матч в 3D: настоящие агенты CS2, вид от игрока, табло сверху" width="100%"></p>
+<p align="center"><a href="site/media/promo-ru.mp4"><img src="docs/showcase/promo-ru.webp" alt="FragLight за 55 секунд: демка на входе, клипы на выходе" width="100%"></a></p>
 
-<p align="center"><sub>Целый матч с FACEIT в 3D прямо в программе. Карта, агенты и оружие берутся из твоей же CS2.</sub></p>
+<p align="center"><sub>FragLight меньше чем за минуту: находит моменты, студия, 3D-превью, бодикам. <a href="site/media/promo-ru.mp4">Полное видео со звуком</a></sub></p>
 
 Искать в демке тот самый 4K, а потом резать его руками, долго и муторно. В FragLight ты открываешь демку, программа сама находит лучшие раунды, ты отмечаешь моменты, жмешь рендер и F10, когда CS2 загрузит демку. Когда все запишется, клипы будут лежать в папке уже со slow-mo, вспышками и HUD.
 

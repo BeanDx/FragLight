@@ -18,9 +18,9 @@
 
 <br>
 
-<p align="center"><img src="docs/screenshots/native-match3d-en.webp" alt="Whole match in 3D: real CS2 agents, your POV, the scoreboard on top" width="100%"></p>
+<p align="center"><a href="site/media/promo-en.mp4"><img src="docs/showcase/promo-en.webp" alt="FragLight in 55 seconds: demo in, highlight clips out" width="100%"></a></p>
 
-<p align="center"><sub>A whole FACEIT match replayed in 3D inside the app. Map, agents and weapons come from your own CS2 install.</sub></p>
+<p align="center"><sub>FragLight in under a minute: it finds the moments, the studio, 3D preview, bodycam. <a href="site/media/promo-en.mp4">Full video with sound</a></sub></p>
 
 Scrubbing through a demo for that one 4K and then cutting it by hand takes forever. With FragLight you open the demo, it finds your best rounds, you tick the moments, hit render and press F10 once CS2 has loaded it. When it's done the clips are in a folder with slow-mo, kill flashes and the HUD already on them.
 
