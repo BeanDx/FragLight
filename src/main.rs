@@ -266,6 +266,9 @@ struct App {
     settings: Settings,
     sys_info: Option<clipforge_core::system::SystemInfo>,
     sys_busy: bool,
+    diag_busy: bool,
+    /// result of the last diagnostics save: file path or the error
+    diag_note: Option<Result<String, String>>,
     /// the backend this window started with (Settings → Graphics applies on restart)
     gpu_started: String,
     sn: settings_view::SubNav,
@@ -321,6 +324,8 @@ impl App {
             settings: settings::load(),
             sys_info: None,
             sys_busy: false,
+            diag_busy: false,
+            diag_note: None,
             gpu_started: String::new(),
             sn: settings_view::SubNav::default(),
             rc: settings_view::RenderCount::default(),
@@ -360,6 +365,9 @@ impl App {
         let gpu = app.detect_gpu();
         let cs2 = app.settings.paths.cs2.clone();
         let boot = Task::perform(blocking(move || boot(cs2)), |b| Msg::Loaded(Box::new(b)));
+        // new CS2 build since the last start: skin catalog and lobby offsets refresh right away
+        let build_cs2 = app.settings.paths.cs2.clone();
+        let game_build = Task::perform(blocking(move || clipforge_core::gamever::sync(&build_cs2)), |b| Msg::Settings(settings_view::SMsg::GameBuild(b)));
         // CLIPFORGE_OPEN opens a demo right away (for testing)
         let open = std::env::var("CLIPFORGE_OPEN").map_or(Task::none(), |p| Task::done(Msg::Demo(demo_view::DMsg::Open(p))));
         let gallery = if app.tab == 4 { app.gallery_load() } else { Task::none() };
@@ -407,7 +415,7 @@ impl App {
             }
             Err(_) => Task::none(),
         };
-        (app, Task::batch([boot, open, gpu, gallery, bc, flip, setup, upd, renders, snap]))
+        (app, Task::batch([boot, open, gpu, gallery, bc, flip, setup, upd, renders, snap, game_build]))
     }
 
     fn hv(&self, h: H) -> f32 {

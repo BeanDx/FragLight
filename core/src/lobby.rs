@@ -81,6 +81,14 @@ fn cache_dir() -> PathBuf {
     crate::util::data_dir().join("offsets")
 }
 
+/// Drop the cached offsets so the next lobby read downloads the dump for the current game build
+pub fn forget_offsets() {
+    *OFFS.lock().unwrap() = None;
+    let dir = cache_dir();
+    let _ = fs::remove_file(dir.join("offsets.json"));
+    let _ = fs::remove_file(dir.join("client_dll.json"));
+}
+
 fn parse(offsets: &str, client: &str) -> Option<Offsets> {
     let o: Value = serde_json::from_str(offsets).ok()?;
     let c: Value = serde_json::from_str(client).ok()?;

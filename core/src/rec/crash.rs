@@ -20,6 +20,11 @@ Get-WinEvent -FilterHashtable @{{LogName='System';ProviderName='Display';Id=4101
     cmd.output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
 }
 
+/// Raw crash lines from the Windows event log over the last week, for the diagnostics report
+pub fn recent_events() -> String {
+    query(7 * 24 * 3600)
+}
+
 // Why the game crashed: short (for the corner notification) and full with advice (for the app window)
 #[derive(Clone, Debug, PartialEq)]
 pub struct Crash {

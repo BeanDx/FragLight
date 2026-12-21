@@ -1402,4 +1402,10 @@ pub static RU: &[(&str, &str)] = &[
     ("version {v} is out, the Update button is in the sidebar", "вышла версия {v}, кнопка «Обновить» в боковой панели"),
     ("this is the latest version", "это последняя версия"),
     ("Check for updates", "Проверить обновления"),
+    ("CS2 updated to {v}", "CS2 обновилась до {v}"),
+    ("Skin catalog and lobby data refreshed", "каталог скинов и данные лобби обновлены"),
+    ("collecting...", "собираю..."),
+    ("saved: {p}", "сохранено: {p}"),
+    ("a text file with versions, paths, GPU and the latest crash info, no keys", "текстовый файл с версиями, путями, видеокартой и последними крашами, без ключей"),
+    ("Save diagnostics", "Сохранить диагностику"),
 ];

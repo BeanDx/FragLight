@@ -104,23 +104,40 @@ pub fn load() -> Result<Catalog, String> {
             return Ok(c);
         }
     }
-    let got = ureq::get(CATALOG_URL)
-        .header("User-Agent", "clipforge")
-        .call()
-        .map_err(|e| t!("skin catalog: {e}", e))
-        .and_then(|mut r| r.body_mut().with_config().limit(64 << 20).read_to_vec().map_err(|e| t!("skin catalog: {e}", e)));
-    match got {
+    match download() {
         Ok(raw) => {
             let c = parse(&raw)?;
-            let _ = fs::create_dir_all(dir());
-            let tmp = f.with_extension("json.tmp");
-            if fs::write(&tmp, &raw).is_ok() {
-                let _ = fs::rename(&tmp, &f);
-            }
+            store(&raw);
             Ok(c)
         }
         Err(e) => fs::read(&f).map_err(|_| e).and_then(|r| parse(&r)),
     }
+}
+
+fn download() -> Result<Vec<u8>, String> {
+    ureq::get(CATALOG_URL)
+        .header("User-Agent", "clipforge")
+        .call()
+        .map_err(|e| t!("skin catalog: {e}", e))
+        .and_then(|mut r| r.body_mut().with_config().limit(64 << 20).read_to_vec().map_err(|e| t!("skin catalog: {e}", e)))
+}
+
+fn store(raw: &[u8]) {
+    let f = dir().join("catalog.json");
+    let _ = fs::create_dir_all(dir());
+    let tmp = f.with_extension("json.tmp");
+    if fs::write(&tmp, raw).is_ok() {
+        let _ = fs::rename(&tmp, &f);
+    }
+}
+
+/// Download the catalog right now, whatever the cache age (after a CS2 update with new skins).
+/// The old cache stays if the download or the parse fails.
+pub fn refresh() -> Result<(), String> {
+    let raw = download()?;
+    parse(&raw)?;
+    store(&raw);
+    Ok(())
 }
 
 fn fnv(s: &str) -> u64 {

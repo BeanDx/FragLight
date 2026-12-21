@@ -35,6 +35,10 @@ pub enum SMsg {
     LobbyMem(bool),
     Lang(&'static str),
     SysCheck,
+    Diag,
+    DiagDone(Result<String, String>),
+    /// CS2 build seen at start, and whether it changed since the last start
+    GameBuild(Option<(clipforge_core::gamever::Build, bool)>),
     SysInfo(Box<SystemInfo>),
     Linked(Link),
     Scrolled,
@@ -152,6 +156,24 @@ impl App {
                 self.sys_busy = true;
                 let out = self.settings.paths.out.clone();
                 return Task::perform(blocking(move || system::info(&out)), |i| Msg::Settings(SMsg::SysInfo(Box::new(i))));
+            }
+            SMsg::Diag => {
+                self.diag_busy = true;
+                self.diag_note = None;
+                let s = self.settings.clone();
+                return Task::perform(blocking(move || clipforge_core::diag::save(&s).map(|p| p.to_string_lossy().into_owned())), |r| Msg::Settings(SMsg::DiagDone(r)));
+            }
+            SMsg::DiagDone(r) => {
+                self.diag_busy = false;
+                if let Ok(p) = &r {
+                    crate::render_view::reveal(p);
+                }
+                self.diag_note = Some(r);
+            }
+            SMsg::GameBuild(b) => {
+                if let Some((b, true)) = b {
+                    crate::toast::note("game-build", &t!("CS2 updated to {v}", v = b.patch), &t!("Skin catalog and lobby data refreshed"), "home");
+                }
             }
             SMsg::SysInfo(i) => {
                 self.sys_busy = false;
@@ -416,8 +438,23 @@ impl App {
             fact(t!("recording engine").into(), "HLAE + ffmpeg".into()),
             fact(t!("data").into(), clipforge_core::util::data_dir().to_string_lossy().into_owned()),
             self.update_line(),
+            self.diag_line(),
         ]
         .into()
+    }
+
+    fn diag_line(&self) -> Element<'_, Msg> {
+        let (msg, c) = match &self.diag_note {
+            _ if self.diag_busy => (t!("collecting...").to_string(), col(ACC)),
+            Some(Ok(p)) => (t!("saved: {p}", p = p.clone()), col(TEXT)),
+            Some(Err(e)) => (e.clone(), col(RED)),
+            None => (t!("a text file with versions, paths, GPU and the latest crash info, no keys").to_string(), col(DIM)),
+        };
+        row![text(msg).font(MONO).size(11.5).color(c).width(Length::Fill), self.chip_btn(H::Set(4), t!("Save diagnostics"), Msg::Settings(SMsg::Diag))]
+            .spacing(16)
+            .align_y(iced::Alignment::Center)
+            .padding(iced::Padding { top: 10.0, ..iced::Padding::ZERO })
+            .into()
     }
 
     // ---------- controls ----------
