@@ -27,6 +27,12 @@ fn hlae_bin(dir: &Path) -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
+// same folder regardless of letter case and slash direction (settings may keep a differently written path)
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let n = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    n(a) == n(b)
+}
+
 fn own_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     base.join("clipforge").join("ffmpeg")
@@ -146,17 +152,68 @@ fn fetch(dir: &Path, on: &dyn Fn(f64, f64)) -> Result<PathBuf, String> {
     Err(t!("could not download ffmpeg: {err}", err))
 }
 
-// Returns the ffmpeg path, downloading our own copy if there's none (progress in MB via ffmpeg-progress)
+// ffmpeg that actually starts: the file existing isn't enough (a broken download, an antivirus
+// that blanked it, a blocked file); that was how "CreateProcessW" in the game came about
+pub fn works(p: &Path) -> bool {
+    let mut cmd = Command::new(p);
+    cmd.arg("-version");
+    no_window(&mut cmd);
+    cmd.output().map(|o| o.status.success() && o.stdout.starts_with(b"ffmpeg")).unwrap_or(false)
+}
+
+// Returns the ffmpeg path, downloading our own copy if there's none or it doesn't start
+// (progress in MB via ffmpeg-progress)
 pub fn ensure_ffmpeg(app: super::host::Sink, hlae: String) -> Result<String, String> {
-    if let Some(p) = find(&hlae) { return Ok(p.to_string_lossy().into_owned()); }
+    let hdir = hlae_dir(&hlae);
+    let own_hlae = hdir.clone().filter(|d| same_dir(d, &crate::rec::hlae::own_dir()));
+    let candidates = [
+        hdir.as_deref().and_then(hlae_bin), hdir.as_deref().and_then(from_ini), own(), installed(),
+    ];
+    // Our own HLAE finds ffmpeg only in its ffmpeg\bin. An ffmpeg from somewhere else (an old HLAE in
+    // Program Files, ffmpeg.ini) used to be passed to the game by full path, and the game failed to start
+    // it ("CreateProcessW"): copy a working one next to our HLAE instead
+    if let Some(src) = candidates.iter().flatten().find(|p| works(p)) {
+        let Some(d) = &own_hlae else { return Ok(src.to_string_lossy().into_owned()) };
+        let dst = d.join("ffmpeg").join("bin").join("ffmpeg.exe");
+        if *src == dst { return Ok(dst.to_string_lossy().into_owned()); }
+        if fs::create_dir_all(dst.parent().unwrap_or(d)).is_ok() && fs::copy(src, &dst).is_ok() && works(&dst) {
+            return Ok(dst.to_string_lossy().into_owned());
+        }
+        return Ok(src.to_string_lossy().into_owned());
+    }
     let on = |done: f64, total: f64| { let _ = super::host::emit(&app, "ffmpeg-progress", (done, total)); };
     // HLAE we downloaded ourselves lives in the user folder, so ffmpeg goes straight into its
     // ffmpeg\bin where HLAE finds it on its own; otherwise into our folder
-    let dir = match hlae_dir(&hlae) {
-        Some(d) if d == crate::rec::hlae::own_dir() => d.join("ffmpeg").join("bin"),
-        _ => own_dir(),
+    let dir = match own_hlae {
+        Some(d) => d.join("ffmpeg").join("bin"),
+        None => own_dir(),
     };
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    fetch(&dir, &on).map(|p| p.to_string_lossy().into_owned())
+    // a broken ffmpeg.exe in the way gets replaced by the download
+    let _ = fs::remove_file(dir.join("ffmpeg.exe"));
+    let p = fetch(&dir, &on)?;
+    if !works(&p) {
+        return Err(t!("ffmpeg downloaded but doesn't start: {path}. An antivirus may be blocking it, add the folder to its exclusions", path = p.display()));
+    }
+    Ok(p.to_string_lossy().into_owned())
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn works_tells_broken_from_real() {
+        let dir = std::env::temp_dir().join("fl_ffmpeg_test");
+        let _ = fs::create_dir_all(&dir);
+        let fake = dir.join("ffmpeg.exe");
+        fs::write(&fake, b"not an exe").unwrap();
+        assert!(!works(&fake));
+        assert!(!works(&dir.join("missing.exe")));
+        let _ = fs::remove_dir_all(&dir);
+        // a real one, if this PC has it
+        let real = own_dir().parent().unwrap().join("hlae").join("ffmpeg").join("bin").join("ffmpeg.exe");
+        if real.exists() { assert!(works(&real)); }
+    }
+}
