@@ -26,16 +26,18 @@ Scrubbing through a demo for that one 4K and then cutting it by hand takes forev
 
 ## What comes out
 
-Both clips are straight out of FragLight: no video editor, no manual cutting, one render button.
+The first two clips are straight out of FragLight: no video editor, no manual cutting, one render button. The third is cut together from several moments, to show more weapons.
 
 <table>
   <tr>
-    <td width="50%"><a href="site/media/ace-5k.mp4"><img src="docs/showcase/ace-5k.webp" alt="A 5K from a demo: slow-mo, kill flashes, victim POV"></a></td>
-    <td width="50%"><a href="site/media/bodycam.mp4"><img src="docs/showcase/bodycam.webp" alt="A round from a demo as bodycam footage, rendered in Unreal Engine 5"></a></td>
+    <td width="33%"><a href="site/media/ace-5k.mp4"><img src="docs/showcase/ace-5k.webp" alt="A 5K from a demo: slow-mo, kill flashes, victim POV"></a></td>
+    <td width="33%"><a href="site/media/bodycam.mp4"><img src="docs/showcase/bodycam.webp" alt="A round from a demo as bodycam footage, rendered in Unreal Engine 5"></a></td>
+    <td width="33%"><a href="site/media/pixel-world.mp4"><img src="docs/showcase/pixel-world.webp" alt="The same demos as an old pixel-art game: sprite weapons, hearts, a pixel HUD"></a></td>
   </tr>
   <tr>
     <td align="center"><sub><b>5K on Dust2</b>, recorded by CS2 through HLAE: slow-mo, kill flashes, victim POV. <a href="site/media/ace-5k.mp4">MP4 with sound</a></sub></td>
     <td align="center"><sub><b>Bodycam</b>, a round from a demo rebuilt in Unreal Engine 5. <a href="site/media/bodycam.mp4">MP4 with sound</a></sub></td>
+    <td align="center"><sub><b>Pixel world</b>, a CS2 demo as an old pixel-art game, in the style of Terraria. <a href="site/media/pixel-world.mp4">MP4 with sound</a></sub></td>
   </tr>
 </table>
 
@@ -91,7 +93,7 @@ Seven steps from moments to the finished video: **Moments → Video → Effects 
 
 - Slow-mo around kills, kill flash in pink, white or gold, headshot zoom, damage numbers, x-ray outlines
 - The game HUD as in the demo, killfeed only, **as in game** (the real CS2 HUD from the player's eyes via an HLAE hook) or the FragLight HUD built from the demo
-- **Pixel world**: the clip turns into an old pixel-art game with sprite weapons, hearts for health, its own sounds and music. Inspired by [Terraria](https://store.steampowered.com/app/105600/Terraria/), the art and the sounds are my own
+- **Pixel world**: the clip turns into an old pixel-art game with sprite weapons, hearts for health, its own sounds and music. Inspired by [Terraria](https://store.steampowered.com/app/105600/Terraria/), the art and the sounds are my own. If you have Terraria installed, the app finds it and takes the real sounds and music from there; if it can't find the game, just show it the folder
 - WASD, mouse and speed on screen, so counter-strafing shows
 - Graphics as in game, **Cinematic** (ReShade: shadows, bounce light, reflections, film color), **Max quality** (records at 2× and scales down) or **Potato** for meme clips
 - Victim POV replay after the clip, the next spawn with the team's reaction on voice

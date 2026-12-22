@@ -1,6 +1,6 @@
 [package]
 name = "clipforge-native"
-version = "0.26.0"
+version = "0.27.0"
 edition = "2024"
 
 # core/ is the shared backend (game data, history, Steam), no UI
@@ -18,8 +18,9 @@ glam = "0.25"
 bytemuck = { version = "1", features = ["derive"] }
 # weapon models from the game (glb with textures), window snapshots for checks
 gltf = "1"
-# demo voice chat in the 3D preview
+# demo voice chat in the 3D preview, sound of the clip player
 cpal = "0.15"
+log = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # player card image to clipboard (for pasting into Discord)
 arboard = { version = "3", default-features = false, features = ["image-data"] }

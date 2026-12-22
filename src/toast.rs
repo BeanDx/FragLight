@@ -244,10 +244,7 @@ impl Toast {
             }
             TMsg::Folder => {
                 if let Some(p) = self.data["clip"]["path"].as_str() {
-                    let mut c = Command::new("explorer");
-                    #[cfg(windows)]
-                    std::os::windows::process::CommandExt::raw_arg(&mut c, format!("/select,\"{p}\""));
-                    let _ = c.spawn();
+                    let _ = clipforge_core::gallery::reveal(p);
                 }
                 self.leaving = Some(now);
             }

@@ -12,6 +12,7 @@ pub mod preflight;
 pub mod render;
 pub mod reshade;
 pub mod sky;
+pub mod terraria;
 pub mod toast;
 
 /// Resources of the installed app sit next to the exe (parser, pov, sky, pixel); without them we use the source tree

@@ -1,21 +1,24 @@
 // Highlights tab: finished clips from the output folder as tiles, with kill filter, search, sort,
-// day separators and a viewer (big frame, play in the default player, show in folder, recycle).
+// day separators and a viewer (player from player.rs, show in folder, recycle).
 //
 // Kept fast on hundreds of clips: the folder is read only on entering the tab and after a render,
 // cached thumbnails (.clipforge_thumbs) are picked up in the same background read, ffmpeg makes the
 // missing ones two at a time and only for visible tiles, and only 24 tiles show until "Show more".
 use crate::{App, H, Msg, blocking, ca, col, fade, mix, white};
 use crate::{ACC, DIM, HEAD, LINE, LINE_HI, MONO, MONO_B, RED, TEAL, TEXT, UI_M};
+use crate::player::{self, Player};
 use clipforge_core::gallery::{self, ClipFile};
 use clipforge_core::util::{Local, now_ms};
 use iced::widget::{Space, column, container, image, mouse_area, row, space, stack, text};
-use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Task, Vector, mouse};
+use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Task, Vector, mouse, window};
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 const PAGE: usize = 24;
 const PER_ROW: usize = 4;
 const THUMB_H: f32 = 158.0;
+/// the frame in the viewer: 16:9 at its full width
+const FRAME_H: f32 = 506.0;
 /// how many thumbnail ffmpeg jobs run at once
 const JOBS: usize = 2;
 
@@ -49,8 +52,19 @@ pub enum GMsg {
     More,
     Open(usize),
     Step(i32),
+    /// arrow keys: another clip, or 5 seconds in the one that plays
+    Arrow(i32),
     Close,
+    /// full screen first, then the viewer
+    Escape,
+    /// start, pause or go on
     Play,
+    Probed(String, Option<(std::path::PathBuf, player::Info)>),
+    /// played to the end
+    Ended,
+    /// ffmpeg can't read the clip
+    Broken,
+    Full,
     Reveal,
     Folder,
     Trash,
@@ -80,6 +94,12 @@ pub struct GlUi {
     open: Option<usize>,
     confirm: bool,
     err: Option<String>,
+    player: Option<Player>,
+    /// what's in the open clip and the ffmpeg to play it with
+    info: Option<(String, Option<(std::path::PathBuf, player::Info)>)>,
+    /// "Play" was pressed before that was known
+    want: bool,
+    full: bool,
 }
 
 fn fmt_size(b: u64) -> String {
@@ -215,6 +235,31 @@ impl GlUi {
         }
         l
     }
+
+    fn current(&self) -> Option<String> {
+        self.open.and_then(|i| self.list().get(i).map(|c| c.path.clone()))
+    }
+
+    /// Closes the player, the clip's file is free after that
+    pub(crate) fn stop(&mut self) {
+        self.player = None;
+        self.want = false;
+    }
+
+    /// The clip is known, start it. Without a video card or ffmpeg it opens in the system's player
+    fn start(&mut self) {
+        self.want = false;
+        let Some(path) = self.current() else { return };
+        match &self.info {
+            Some((_, Some((ff, info)))) if !crate::cpu_render() => self.player = Some(Player::new(ff.clone(), path, *info)),
+            _ => self.err = gallery::play(&path).err(),
+        }
+    }
+}
+
+/// Into full screen or back
+fn screen(full: bool) -> Task<Msg> {
+    window::latest().and_then(move |id| window::set_mode(id, if full { window::Mode::Fullscreen } else { window::Mode::Windowed }))
 }
 
 impl App {
@@ -260,6 +305,19 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// Finds out what's in the open clip ahead of "Play", so that it starts at once
+    fn gallery_probe(&self) -> Task<Msg> {
+        let Some(path) = self.gl.current() else { return Task::none() };
+        let hlae = self.settings.paths.hlae.clone();
+        Task::perform(
+            blocking(move || {
+                let i = clipforge_core::ffmpeg::find(&hlae).and_then(|ff| player::probe(&ff, &path).map(|i| (ff, i)));
+                (path, i)
+            }),
+            |(p, i)| Msg::Gl(GMsg::Probed(p, i)),
+        )
+    }
+
     pub(crate) fn gallery_update(&mut self, m: GMsg) -> Task<Msg> {
         self.now = Instant::now();
         let g = &mut self.gl;
@@ -276,13 +334,24 @@ impl App {
                 // clips deleted outside the app are gone, drop their thumbnails too
                 let alive: std::collections::HashSet<&str> = l.iter().map(|(c, _)| c.path.as_str()).collect();
                 g.meta.retain(|k, _| alive.contains(k.as_str()));
+                let open = g.current();
                 g.clips = Some(l.into_iter().map(|(c, _)| c).collect());
                 if g.shown == 0 {
                     g.shown = PAGE;
                 }
+                // new clips may have moved the open one down the list
+                if let Some(p) = open {
+                    g.open = g.list().iter().position(|c| c.path == p);
+                    if g.open.is_none() {
+                        g.stop();
+                    }
+                }
                 // dev: CLIPFORGE_GL_OPEN=N opens the viewer on clip N right away
                 if let Some(n) = std::env::var("CLIPFORGE_GL_OPEN").ok().and_then(|v| v.parse().ok()).filter(|_| g.open.is_none()) {
                     g.open = Some(n);
+                    // and CLIPFORGE_GL_PLAY starts it
+                    g.want = std::env::var_os("CLIPFORGE_GL_PLAY").is_some();
+                    return Task::batch([self.gallery_probe(), self.gallery_pump()]);
                 }
                 return self.gallery_pump();
             }
@@ -316,35 +385,77 @@ impl App {
                 return self.gallery_pump();
             }
             GMsg::Open(i) => {
+                g.stop();
                 g.open = Some(i);
                 g.confirm = false;
+                return self.gallery_probe();
             }
+            GMsg::Arrow(d) => match &g.player {
+                Some(p) => p.skip(d as f64 * 5.0),
+                None => return self.gallery_update(GMsg::Step(d)),
+            },
             GMsg::Step(d) => {
                 if let Some(i) = g.open {
                     let n = g.list().len();
                     let j = (i as i64 + d as i64).clamp(0, n.saturating_sub(1) as i64) as usize;
+                    if j == i {
+                        return Task::none();
+                    }
+                    g.stop();
                     g.open = Some(j);
                     g.confirm = false;
                     // scrolled past what's shown: load more thumbnails
                     if j + 1 >= g.shown {
                         g.shown += PAGE;
-                        return self.gallery_pump();
+                        return Task::batch([self.gallery_probe(), self.gallery_pump()]);
+                    }
+                    return self.gallery_probe();
+                }
+            }
+            GMsg::Escape if g.full => return self.gallery_update(GMsg::Full),
+            GMsg::Close | GMsg::Escape => {
+                g.stop();
+                g.open = None;
+                g.confirm = false;
+                if std::mem::take(&mut g.full) {
+                    return screen(false);
+                }
+            }
+            GMsg::Play => {
+                if let Some(p) = &g.player {
+                    p.toggle();
+                } else if g.info.as_ref().map(|i| &i.0) == g.current().as_ref() {
+                    g.start();
+                } else {
+                    g.want = true;
+                }
+            }
+            GMsg::Probed(path, i) => {
+                if g.current().as_ref() == Some(&path) {
+                    g.info = Some((path, i));
+                    if g.want {
+                        g.start();
                     }
                 }
             }
-            GMsg::Close => {
-                g.open = None;
-                g.confirm = false;
+            // only the button changes
+            GMsg::Ended => {}
+            GMsg::Broken => {
+                g.stop();
+                g.info = g.current().map(|p| (p, None));
+                g.start();
+                if std::mem::take(&mut g.full) {
+                    return screen(false);
+                }
             }
-            GMsg::Play => {
-                if let Some(c) = g.open.and_then(|i| g.list().get(i).map(|c| c.path.clone())) {
-                    if let Err(e) = gallery::play(&c) {
-                        g.err = Some(e);
-                    }
+            GMsg::Full => {
+                if g.player.is_some() {
+                    g.full = !g.full;
+                    return screen(g.full);
                 }
             }
             GMsg::Reveal => {
-                if let Some(c) = g.open.and_then(|i| g.list().get(i).map(|c| c.path.clone())) {
+                if let Some(c) = g.current() {
                     let _ = gallery::reveal(&c);
                 }
             }
@@ -352,13 +463,14 @@ impl App {
                 let _ = gallery::reveal(&self.settings.paths.out);
             }
             GMsg::Trash => {
-                let Some(p) = g.open.and_then(|i| g.list().get(i).map(|c| c.path.clone())) else { return Task::none() };
+                let Some(p) = g.current() else { return Task::none() };
                 // the first press asks, the second sends it to the Recycle Bin
                 if !g.confirm {
                     g.confirm = true;
                     return Task::none();
                 }
                 g.confirm = false;
+                g.stop();
                 return Task::perform(blocking(move || { let r = gallery::trash(&p); (p, r) }), |(p, r)| Msg::Gl(GMsg::Trashed(p, r)));
             }
             GMsg::Trashed(p, r) => match r {
@@ -369,6 +481,7 @@ impl App {
                     g.meta.remove(&p);
                     let n = g.list().len();
                     g.open = if n == 0 { None } else { g.open.map(|i| i.min(n - 1)) };
+                    return self.gallery_probe();
                 }
                 Err(e) => g.err = Some(e),
             },
@@ -470,11 +583,11 @@ impl App {
         let mut kills = row![].spacing(6);
         for (i, (k, l)) in KILLS.iter().enumerate() {
             let n = if *k == 0 { all.len() } else { counts[*k as usize] };
-            kills = kills.push(pill(H::Gl(HV_KILL + i as u32), l.to_string(), Some(n), g.kills == *k, Msg::Gl(GMsg::Kills(*k))));
+            kills = kills.push(pill(H::Gl(HV_KILL + i as u32), clipforge_core::i18n::tr(l).to_string(), Some(n), g.kills == *k, Msg::Gl(GMsg::Kills(*k))));
         }
         let mut sorts = row![].spacing(6);
         for (i, l) in SORTS.iter().enumerate() {
-            sorts = sorts.push(pill(H::Gl(HV_SORT + i as u32), l.to_string(), None, g.sort as usize == i, Msg::Gl(GMsg::Sort(i as u8))));
+            sorts = sorts.push(pill(H::Gl(HV_SORT + i as u32), clipforge_core::i18n::tr(l).to_string(), None, g.sort as usize == i, Msg::Gl(GMsg::Sort(i as u8))));
         }
         let top = row![
             kills,
@@ -549,7 +662,7 @@ impl App {
     fn frame_of<'a>(&self, c: &ClipFile, h: f32, height: f32, big: bool) -> Element<'a, Msg> {
         let m = self.gl.meta.get(&c.path);
         let pic: Element<Msg> = match m.and_then(|m| m.img.clone()) {
-            Some(img) => image(img).width(Length::Fill).height(Length::Fill).content_fit(iced::ContentFit::Cover).into(),
+            Some(img) => image(img).width(Length::Fill).height(Length::Fill).content_fit(if big { iced::ContentFit::Contain } else { iced::ContentFit::Cover }).into(),
             None => {
                 let failed = m.is_some();
                 container(text(if failed { t!("no preview") } else { "" }).font(MONO).size(11).color(col(DIM)))
@@ -657,16 +770,33 @@ impl App {
                 });
             if on { hov(b, hid, msg) } else { b.into() }
         };
+        let playing = g.player.as_ref().is_some_and(Player::playing);
+        let screen = g.player.as_ref().map(|p| {
+            // the thumbnail stays under the picture until the first frame is there
+            let still: Element<Msg> = match g.meta.get(&c.path).and_then(|m| m.img.clone()).filter(|_| !g.full) {
+                Some(img) => image(img).width(Length::Fill).height(Length::Fill).content_fit(iced::ContentFit::Contain).into(),
+                None => Space::new().width(Length::Fill).height(Length::Fill).into(),
+            };
+            let height = if g.full { Length::Fill } else { Length::Fixed(FRAME_H) };
+            container(stack![still, player::video(&p.sh), player::controls(&p.sh, g.full)]).width(Length::Fill).height(height).style(|_| crate::bg(Color::BLACK))
+        });
+        let screen = match screen {
+            Some(s) if g.full => return Some(iced::widget::opaque(s)),
+            s => s,
+        };
         let bh = self.hv(H::Gl(HV_BIG));
-        let big = hov(self.frame_of(c, bh, 500.0, true), H::Gl(HV_BIG), Msg::Gl(GMsg::Play));
-        let stage = stack![
-            big,
+        let big: Element<Msg> = match screen {
+            Some(s) => s.into(),
+            None => hov(self.frame_of(c, bh, FRAME_H, true), H::Gl(HV_BIG), Msg::Gl(GMsg::Play)),
+        };
+        let arrows = (!playing).then(|| {
             container(row![arrow(HV_PREV, "‹", i > 0, Msg::Gl(GMsg::Step(-1))), space::horizontal(), arrow(HV_NEXT, "›", i + 1 < n, Msg::Gl(GMsg::Step(1)))].align_y(iced::Alignment::Center))
                 .padding([0, 14])
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .center_y(Length::Fill),
-        ];
+                .center_y(Length::Fill)
+        });
+        let stage = stack![big].push(arrows);
 
         let btn = |id: u32, label: String, kind: u8, msg: Msg| -> Element<'_, Msg> {
             let hid = H::Gl(id);
@@ -687,14 +817,19 @@ impl App {
         let acts = row![
             text(c.name.clone()).font(MONO).size(11).color(col(DIM)).wrapping(text::Wrapping::None),
             space::horizontal(),
-            btn(HV_PLAY, t!("▶ Play").into(), 0, Msg::Gl(GMsg::Play)),
+            btn(HV_PLAY, if playing { t!("Pause").into() } else { t!("▶ Play").into() }, 0, Msg::Gl(GMsg::Play)),
             btn(HV_REVEAL, t!("Show in folder").into(), 1, Msg::Gl(GMsg::Reveal)),
             btn(HV_TRASH, if g.confirm { t!("Really move to Recycle Bin?").into() } else { t!("Move to Recycle Bin").into() }, 2, Msg::Gl(GMsg::Trash)),
             btn(HV_CLOSE, t!("Close").into(), 1, Msg::Gl(GMsg::Close)),
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center);
-        let hint = text(t!("← → next clips · Esc close · click the frame to play")).font(MONO).size(10.5).color(fade(col(DIM), 0.7));
+        let hint = if g.player.is_some() {
+            t!("Space pause · ← → 5 seconds · F full screen · Esc close")
+        } else {
+            t!("← → next clips · Esc close · click the frame to play")
+        };
+        let hint = text(hint).font(MONO).size(10.5).color(fade(col(DIM), 0.7));
         let boxed = container(column![head, stage, acts, hint].spacing(14)).padding(20).width(Length::Fill).max_width(940).style(|_| container::Style {
             background: Some(Background::Color(Color::from_rgb8(0x13, 0x13, 0x18))),
             border: Border { color: col(LINE_HI), width: 1.0, radius: 18.0.into() },

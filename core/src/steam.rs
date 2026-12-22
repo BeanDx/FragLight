@@ -67,7 +67,8 @@ fn libraries(root: &Path) -> Vec<PathBuf> {
     v
 }
 
-pub fn find_cs2() -> Option<String> {
+/// First Steam library that has this file or folder (path from the library's root)
+pub fn find_file(rel: &str) -> Option<PathBuf> {
     let root = PathBuf::from(steam_root().replace('/', "\\"));
     let mut libs = libraries(&root);
     // fallbacks for when Steam isn't where the registry says
@@ -76,7 +77,11 @@ pub fn find_cs2() -> Option<String> {
         libs.push(PathBuf::from(format!(r"{d}:\SteamLibrary")));
         libs.push(PathBuf::from(format!(r"{d}:\Steam")));
     }
-    libs.iter().map(|l| l.join(CS2_REL)).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
+    libs.iter().map(|l| l.join(rel)).find(|p| p.exists())
+}
+
+pub fn find_cs2() -> Option<String> {
+    find_file(CS2_REL).map(|p| p.to_string_lossy().into_owned())
 }
 
 pub fn persona(root: &str, id: &str) -> String {

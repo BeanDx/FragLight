@@ -120,9 +120,23 @@ pub fn play(path: &str) -> Result<(), String> {
     Command::new("explorer").arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// Shows a file in its folder, a folder is just opened
 pub fn reveal(path: &str) -> Result<(), String> {
-    let arg = if Path::new(path).is_dir() { path.to_string() } else { format!("/select,{path}") };
-    Command::new("explorer").arg(arg).spawn().map(|_| ()).map_err(|e| e.to_string())
+    let mut cmd = Command::new("explorer");
+    let arg = reveal_arg(path);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::raw_arg(&mut cmd, arg);
+    #[cfg(not(windows))]
+    cmd.arg(arg);
+    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Explorer wants /select,"path": quotes around the whole argument, as a plain arg() puts them when the
+/// path has spaces, make it open Documents instead. It doesn't know forward slashes either
+fn reveal_arg(path: &str) -> String {
+    let dir = Path::new(path).is_dir();
+    let path = path.replace('/', "\\");
+    if dir { format!("\"{path}\"") } else { format!("/select,\"{path}\"") }
 }
 
 /// Only ever to the Recycle Bin so the clip can be restored; the thumbnail goes right away
@@ -155,12 +169,19 @@ pub fn trash(path: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_name;
+    use super::{parse_name, reveal_arg};
 
     #[test]
     fn names() {
         assert_eq!(parse_name("2026-10-31 02-26-59 R15 4K.mp4"), (Some((2026, 10, 31, 2, 26)), Some(15), 4, 0));
         assert_eq!(parse_name("2026-10-31 02-26-59 reel 3 clips.mp4"), (Some((2026, 10, 31, 2, 26)), None, 0, 3));
         assert_eq!(parse_name("my clip.mp4"), (None, None, 0, 0));
+    }
+
+    #[test]
+    fn explorer_gets_the_path_in_quotes() {
+        assert_eq!(reveal_arg("C:/Videos/2026-12-22 18-23-47 R09 3K.mp4"), "/select,\"C:\\Videos\\2026-12-22 18-23-47 R09 3K.mp4\"");
+        let dir = std::env::temp_dir();
+        assert!(!reveal_arg(&dir.to_string_lossy()).starts_with("/select"));
     }
 }

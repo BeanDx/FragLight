@@ -348,19 +348,10 @@ impl App {
     }
 }
 
-/// Show a file in Explorer. With spaces in the path Explorer only understands /select,"path", without
-/// quotes around the whole argument that a plain arg() would add
 pub(crate) fn reveal(path: &str) {
-    let path = path.replace('/', "\\");
-    let mut cmd = std::process::Command::new("explorer");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.raw_arg(format!("/select,\"{path}\""));
+    if let Err(e) = clipforge_core::gallery::reveal(path) {
+        log::warn!("show in folder: {e}");
     }
-    #[cfg(not(windows))]
-    cmd.arg(&path);
-    let _ = cmd.spawn();
 }
 
 fn note<'a>(t: String, c: Color) -> Element<'a, Msg> {

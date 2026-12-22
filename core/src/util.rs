@@ -34,6 +34,49 @@ pub fn process_running(image: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Command line of a running program, None when it isn't running (or doesn't let itself be asked)
+#[cfg(windows)]
+pub fn command_line(image: &str) -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, UNICODE_STRING};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(process: *mut core::ffi::c_void, class: i32, out: *mut core::ffi::c_void, size: u32, used: *mut u32) -> i32;
+    }
+    const COMMAND_LINE: i32 = 60;
+    let pid = unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE { return None; }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = None;
+        let mut more = Process32FirstW(snap, &mut e) != 0;
+        while more && found.is_none() {
+            let len = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
+            if String::from_utf16_lossy(&e.szExeFile[..len]).eq_ignore_ascii_case(image) { found = Some(e.th32ProcessID); }
+            more = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+        found?
+    };
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() { return None; }
+        // the header is followed by the text it points to; at most 64 KB, u64 keeps the header aligned
+        let mut buf = vec![0u64; 8300];
+        let mut used = 0;
+        let status = NtQueryInformationProcess(h, COMMAND_LINE, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut used);
+        CloseHandle(h);
+        if status < 0 { return None; }
+        let s = &*buf.as_ptr().cast::<UNICODE_STRING>();
+        if s.Buffer.is_null() { return None; }
+        Some(String::from_utf16_lossy(std::slice::from_raw_parts(s.Buffer, s.Length as usize / 2)))
+    }
+}
+#[cfg(not(windows))]
+pub fn command_line(_: &str) -> Option<String> { None }
+
 // Time zone offset in seconds, read from Windows once
 pub fn tz_offset() -> i64 {
     static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();

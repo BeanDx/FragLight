@@ -258,8 +258,28 @@ fn s_str<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
     x.as_str()
 }
 
+// -insecure in the launch options: this CS2 is recording clips (HLAE requires it) or only plays demos,
+// servers with VAC don't let it in
+fn insecure(cmdline: &str) -> bool {
+    cmdline.split_whitespace().any(|a| a.trim_matches('"').eq_ignore_ascii_case("-insecure"))
+}
+
+// The same for the running game. It's asked every few seconds: messages come twice a second
+fn recording() -> bool {
+    static LAST: Mutex<Option<(u64, bool)>> = Mutex::new(None);
+    let mut g = LAST.lock().unwrap();
+    let now = now_ms();
+    if let Some((at, r)) = *g { if now.saturating_sub(at) < 3_000 { return r; } }
+    // the last message can arrive when the game is already gone: then it's what it was before
+    let r = crate::util::command_line("cs2.exe").map(|c| insecure(&c)).unwrap_or_else(|| g.is_some_and(|(at, r)| r && now.saturating_sub(at) < 30_000));
+    *g = Some((now, r));
+    r
+}
+
 fn handle(v: Value) {
     if s_str(&v, &["auth", "token"]) != Some(TOKEN) { return; }
+    // a render isn't playing: no matches, no hours, no session summary after it
+    if recording() { return; }
     let mut g = LIVE.lock().unwrap();
     let l = g.get_or_insert_with(Live::default);
     let now = now_ms();
@@ -639,3 +659,24 @@ pub fn home() -> HomeData {
 
 // Modes without rounds and team score (deathmatch, arms race), for the screen
 pub fn is_roundless(mode: &str) -> bool { roundless(mode) }
+
+#[cfg(test)]
+mod tests {
+    use super::insecure;
+
+    #[test]
+    fn a_render_is_told_from_a_game() {
+        assert!(insecure(r#""C:\Steam\game\bin\win64\cs2.exe" -steam -insecure -novid +playdemo "C:/my clips/skins.dem" +exec clipforge"#));
+        assert!(!insecure(r#""C:\Steam\game\bin\win64\cs2.exe" -steam -condebug -novid"#));
+        assert!(!insecure(r#""C:\not-insecure\cs2.exe" -steam"#));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn own_command_line_is_read() {
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(crate::util::command_line(&name).unwrap().contains(name.trim_end_matches(".exe")));
+        assert!(crate::util::command_line("no such program.exe").is_none());
+    }
+}

@@ -24,6 +24,7 @@ const VOLUME: f32 = 0.7;
 const HV_SCENE: u32 = 120; // +i
 const HV_TRACK: u32 = 130; // +i
 const HV_SOUND: u32 = 140;
+const HV_GAME: u32 = 141;
 // switches: H::Switch(..)
 const SW_ON: u8 = 60;
 const SW_PART: u8 = 61; // +i
@@ -50,8 +51,13 @@ impl Scene {
 #[derive(Debug, Clone)]
 pub enum PxMsg {
     Tick(Instant),
-    /// None: the files aren't there, the card works without a preview
-    Loaded(Option<Arc<Vec<Scene>>>),
+    /// None: the files aren't there, the card works without a preview.
+    /// true: the player has Terraria, the sounds are taken from it
+    Loaded(Option<Arc<Vec<Scene>>>, bool),
+    /// ask for the folder with Terraria
+    FindGame,
+    /// None: the window was closed, false: no sounds of the game in that folder
+    Game(Option<bool>),
     Shot(usize, usize, Option<(Handle, Handle)>),
     /// the divider follows the cursor: 0..1 of the width
     Move(f32),
@@ -81,6 +87,14 @@ pub struct PxUi {
     /// seconds the preview has been running, for the idle sway
     clock: f32,
     sound: bool,
+    /// sounds and music come from the player's Terraria
+    real: bool,
+    /// the search for Terraria is over
+    looked: bool,
+    /// the folder the player has shown isn't the game's
+    wrong: bool,
+    /// the track last played: its number and samples
+    track: Option<(u32, Vec<i16>)>,
     /// the music goes on from scene to scene
     music_from: Option<Instant>,
 }
@@ -98,6 +112,61 @@ fn split_frames(b: &[u8]) -> Vec<Range<usize>> {
             _ => {}
         }
         i += 1;
+    }
+    out
+}
+
+/// Sounds in the preview: sample they start at (exact, or they can't be taken out), name, pitch, volume. The recording has them upside down, hence the minus
+type Hits = &'static [(usize, &'static str, f32, f32)];
+const RIFLE_HITS: Hits = &[
+    (22915, "ak2", 1.0, -0.59), (26258, "ak3", 1.0, -0.56), (26259, "kill1", 1.0, -0.55), (29974, "ak1", 1.0, -0.55),
+    (32574, "ak3", 1.0, -0.55), (36289, "ak2", 1.0, -0.55), (58581, "ak3", 1.0, -0.55), (61924, "ak2", 1.0, -0.40),
+    (62295, "hurt2", 1.0, -0.44), (65268, "ak2", 1.0, -0.58), (68240, "ak1", 1.0, -0.43), (70840, "hurt3", 1.0, -0.47),
+    (71584, "ak2", 1.0, -0.51), (74556, "ak3", 1.0, -0.56), (75299, "kill1", 1.0, -0.59), (77900, "ak1", 1.0, -0.57),
+    (81243, "ak3", 1.0, -0.57), (84215, "ak2", 1.0, -0.57),
+];
+const PISTOL_HITS: Hits = &[
+    (15112, "hurt2", 1.0, -0.52), (16969, "hurt3", 1.0, -0.43), (21428, "hurt1", 1.0, -0.40), (21801, "dg2", 0.998, -0.36),
+    (24773, "kill1", 1.0, -0.53), (29231, "dg1", 1.016, -0.46),
+];
+const SWORD_HITS: Hits = &[
+    (2797, "step_s", 1.0, -0.21), (12885, "step_s", 1.0, -0.36), (19199, "swing_s", 1.0, -0.46), (22547, "step_s", 1.0, -0.31),
+    (32575, "step_s", 1.0, -0.36), (34802, "swing_s", 1.0, -0.46), (47062, "swing_s", 1.0, -0.46), (60437, "swing_s", 1.0, -0.47),
+];
+
+/// The preview was recorded with the app's own sounds: takes them out and puts the ones from dir in their place
+fn swap_sounds(game: &mut [i16], hits: Hits, own: &std::path::Path, dir: &std::path::Path) {
+    for (at, name, pitch, vol) in hits {
+        let read = |d: &std::path::Path| std::fs::read(d.join(format!("{name}.wav"))).ok().map(|b| at_rate(&wav_samples(&b), 1, wav_rate(&b) as f32 * pitch));
+        let (Some(old), Some(new)) = (read(own), read(dir)) else { continue };
+        for i in 0..old.len().max(new.len()) {
+            let v = (new.get(i).copied().unwrap_or(0) as f32 - old.get(i).copied().unwrap_or(0) as f32) * vol;
+            for s in game.iter_mut().skip((at + i) * 2).take(2) {
+                *s = (*s as f32 + v).clamp(-32768.0, 32767.0) as i16;
+            }
+        }
+    }
+}
+
+fn wav_rate(b: &[u8]) -> u32 {
+    b.get(24..28).map_or(RATE, |r| u32::from_le_bytes([r[0], r[1], r[2], r[3]])).max(1)
+}
+
+/// Samples of ch channels brought from their rate to the preview's one
+fn at_rate(x: &[i16], ch: usize, rate: f32) -> Vec<i16> {
+    let step = rate as f64 / RATE as f64;
+    if step == 1.0 {
+        return x.to_vec();
+    }
+    let n = x.len() / ch;
+    let mut out = Vec::with_capacity((n as f64 / step) as usize * ch);
+    for i in 0..(n as f64 / step) as usize {
+        let p = i as f64 * step;
+        let (k, t) = (p as usize, p.fract());
+        for c in 0..ch {
+            let (a, b) = (x[k * ch + c] as f64, x[(k + 1).min(n - 1) * ch + c] as f64);
+            out.push((a + (b - a) * t) as i16);
+        }
     }
     out
 }
@@ -150,17 +219,23 @@ fn mix_sound(game: &[i16], from: f32, music: &[i16], music_from: f32) -> Vec<i16
         .collect()
 }
 
-fn load() -> Option<Arc<Vec<Scene>>> {
-    let dir = clipforge_core::rec::pixel::res_dir().join("preview");
+/// real: folder with the sounds of the player's Terraria
+fn load(real: Option<&std::path::Path>) -> Option<Arc<Vec<Scene>>> {
+    let res = clipforge_core::rec::pixel::res_dir();
+    let dir = res.join("preview");
     let wav = |n: String| std::fs::read(dir.join(n)).map(|b| wav_samples(&b)).unwrap_or_default();
     let mut out = Vec::new();
-    for (name, _) in SCENES {
+    for ((name, _), hits) in SCENES.into_iter().zip([RIFLE_HITS, PISTOL_HITS, SWORD_HITS]) {
         let data = std::fs::read(dir.join(format!("{name}.mjpg"))).ok()?;
         let frames = split_frames(&data);
         if frames.is_empty() {
             return None;
         }
-        out.push(Scene { data, frames, plain: wav(format!("{name}_plain.wav")), pixel: wav(format!("{name}_pixel.wav")) });
+        let mut pixel = wav(format!("{name}_pixel.wav"));
+        if let Some(real) = real {
+            swap_sounds(&mut pixel, hits, &res.join("sounds"), real);
+        }
+        out.push(Scene { data, frames, plain: wav(format!("{name}_plain.wav")), pixel });
     }
     Some(Arc::new(out))
 }
@@ -192,6 +267,15 @@ fn play(wav: Vec<u8>) {
 #[cfg(not(windows))]
 fn play(_: Vec<u8>) {}
 
+/// Looks for Terraria, then loads the preview with the sounds that will be in the recording
+fn find_and_load() -> Task<Msg> {
+    let work = || {
+        let real = clipforge_core::rec::terraria::unpack();
+        (load(real.as_deref()), real.is_some())
+    };
+    Task::perform(blocking(work), |(s, real)| Msg::Px(PxMsg::Loaded(s, real)))
+}
+
 impl App {
     /// The preview runs only while it's on screen; in the background it just gets its first frame
     fn px_shown(&self) -> bool {
@@ -216,12 +300,13 @@ impl App {
         let now = Instant::now();
         let from = px.from.map_or(0.0, |t| (now - t).as_secs_f32());
         let started = *px.music_from.get_or_insert(now);
-        let music = match fx.pixel_track {
-            0 => Vec::new(),
-            n => std::fs::read(clipforge_core::rec::pixel::music_file(n)).map(|b| wav_samples(&b)).unwrap_or_default(),
-        };
+        let n = fx.pixel_track;
+        if n > 0 && px.track.as_ref().is_none_or(|t| t.0 != n) {
+            px.track = Some((n, std::fs::read(clipforge_core::rec::pixel::music_file(n)).map(|b| at_rate(&wav_samples(&b), 2, wav_rate(&b) as f32)).unwrap_or_default()));
+        }
+        let music = px.track.as_ref().filter(|_| n > 0).map_or(&[][..], |t| &t.1);
         let game = if fx.pixel_sounds { &sc.pixel } else { &sc.plain };
-        play(to_wav(&mix_sound(game, from, &music, (now - started).as_secs_f32())));
+        play(to_wav(&mix_sound(game, from, music, (now - started).as_secs_f32())));
     }
 
     fn px_go(&mut self, scene: usize) {
@@ -241,7 +326,7 @@ impl App {
                 if !px.asked {
                     px.asked = true;
                     px.split = 0.5;
-                    return Task::perform(blocking(load), |s| Msg::Px(PxMsg::Loaded(s)));
+                    return find_and_load();
                 }
                 let Some(scenes) = px.scenes.clone() else { return Task::none() };
                 let dt = px.last.map_or(0.0, |l| (t - l).as_secs_f32());
@@ -270,10 +355,27 @@ impl App {
                 px.decoding = true;
                 return Task::perform(blocking(move || decode(&scenes[s].data[scenes[s].frames[k].clone()])), move |p| Msg::Px(PxMsg::Shot(s, k, p)));
             }
-            PxMsg::Loaded(s) => {
+            PxMsg::Loaded(s, real) => {
+                self.px.real = real;
+                self.px.looked = true;
+                self.px.track = None;
                 self.px.missing = s.is_none();
                 self.px.scenes = s;
                 self.px.from = Some(Instant::now());
+                if self.px.sound {
+                    self.px_sound();
+                }
+            }
+            PxMsg::FindGame => {
+                let ask = || rfd::FileDialog::new().set_title(t!("Folder with Terraria")).pick_folder().map(|d| clipforge_core::rec::terraria::choose(&d));
+                return Task::perform(blocking(ask), |r| Msg::Px(PxMsg::Game(r)));
+            }
+            PxMsg::Game(None) => {}
+            PxMsg::Game(Some(ok)) => {
+                self.px.wrong = !ok;
+                if ok {
+                    return find_and_load();
+                }
             }
             PxMsg::Shot(s, k, pair) => {
                 self.px.decoding = false;
@@ -395,15 +497,31 @@ impl App {
                 .color(mix(col(DIM), col(TEXT), 0.35)),
         ]
         .spacing(8);
+        let sounds = if self.px.real {
+            t!("Taken from your Terraria, and so is the music")
+        } else {
+            t!("Shots, hits and steps, other players' shots are quieter")
+        };
         let part = |i: u8, v: bool, label: &'static str, hint: &'static str| self.switch(SW_PART + i, v, label, hint, Msg::Px(PxMsg::Part(i, !v)));
         let tracks = row([t!("None"), t!("Track 1"), t!("Track 2")].into_iter().enumerate().map(|(i, name)| {
             self.pill(H::St(HV_TRACK + i as u32), name, fx.pixel_track == i as u32, Msg::Px(PxMsg::Track(i as u32)))
         }))
         .spacing(6);
+        let game = (self.px.looked && !self.px.real).then(|| {
+            let note = if self.px.wrong { t!("No Terraria sounds in this folder") } else { t!("Have Terraria? The sounds will come from it") };
+            let color = if self.px.wrong { col(crate::RED) } else { col(DIM) };
+            row![
+                text(note).size(12.5).color(color).width(Length::Fill),
+                self.pill(H::St(HV_GAME), t!("Show folder"), false, Msg::Px(PxMsg::FindGame)),
+            ]
+            .spacing(12)
+            .align_y(iced::Alignment::Center)
+        });
         let parts = column![
             part(0, fx.pixel_weapons, t!("Weapons"), t!("Every gun and knife becomes a sprite")),
             part(1, fx.pixel_hud, t!("Hearts and HUD"), t!("Framed radar, hearts, red edges on damage")),
-            part(2, fx.pixel_sounds, t!("Sounds"), t!("Shots, hits and steps, other players' shots are quieter")),
+            part(2, fx.pixel_sounds, t!("Sounds"), sounds),
+            game,
             row![text(t!("Music")).font(crate::UI_M).size(14).color(col(TEXT)), space::horizontal(), tracks].spacing(12).align_y(iced::Alignment::Center).padding(iced::Padding { top: 8.0, ..iced::Padding::ZERO }),
         ]
         .spacing(2);
@@ -585,7 +703,7 @@ mod tests {
 
     #[test]
     fn preview_files_load() {
-        let s = load().expect("res/pixel/preview");
+        let s = load(None).expect("res/pixel/preview");
         for sc in s.iter() {
             // picture and sound of a scene are of the same length
             for snd in [&sc.plain, &sc.pixel] {
@@ -593,6 +711,30 @@ mod tests {
             }
             assert!(decode(&sc.data[sc.frames[0].clone()]).is_some());
         }
+    }
+
+    /// Swapping the sounds for silence leaves what the game itself added: the preview gets quieter
+    /// wherever they were, so the list of hits really is what's heard there
+    #[test]
+    fn preview_sounds_are_found() {
+        let own = clipforge_core::rec::pixel::res_dir().join("sounds");
+        let dir = std::env::temp_dir().join(format!("fraglight_silence_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (_, name, ..) in [RIFLE_HITS, PISTOL_HITS, SWORD_HITS].concat() {
+            std::fs::copy(own.join("mute.wav"), dir.join(format!("{name}.wav"))).unwrap();
+        }
+        let power = |s: &[i16]| s.iter().map(|&v| (v as f64).powi(2)).sum::<f64>();
+        let (a, b) = (load(None).unwrap(), load(Some(&dir)).unwrap());
+        let left: Vec<f64> = a.iter().zip(b.iter()).map(|(a, b)| power(&b.pixel) / power(&a.pixel)).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(left[0] < 0.5 && left[1] < 0.9 && left[2] < 0.35, "{left:?}");
+    }
+
+    #[test]
+    fn rate_is_changed() {
+        assert_eq!(at_rate(&[0, 100, 10, 110, 20, 120, 30, 130], 2, RATE as f32 * 2.0), [0, 100, 20, 120]);
+        assert_eq!(at_rate(&[0, 10], 1, RATE as f32 / 2.0), [0, 5, 10, 10]);
+        assert!(at_rate(&[], 2, 44_100.0).is_empty());
     }
 
     #[test]
@@ -612,11 +754,26 @@ mod tests {
         use iced_runtime::user_interface::{Cache, UserInterface};
         let mut app = App::new().0;
         (app.clip.fx.pixel, app.clip.fx.pixel_weapons, app.clip.fx.pixel_hud, app.clip.fx.pixel_sounds) = (true, true, true, true);
-        let s = load().expect("res/pixel/preview");
+        let s = load(None).expect("res/pixel/preview");
         let (a, b) = decode(&s[0].data[s[0].frames[0].clone()]).unwrap();
         app.px.shot = Some((0, 0, a, b));
         app.px.scenes = Some(s);
         let mut r = iced::futures::executor::block_on(<Renderer as Headless>::new(crate::UI, 14.0.into(), Some("tiny-skia"))).unwrap();
+        // Terraria wasn't found: the card offers to show its folder
+        app.px.looked = true;
+        let mut ui = UserInterface::build(app.pixel_card(), Size::new(1110.0, 900.0), Cache::new(), &mut r);
+        let mut found = 0;
+        for y in (300..420).step_by(6) {
+            let at = Point::new(1050.0, y as f32);
+            let mut out = Vec::new();
+            for e in [mouse::Event::CursorMoved { position: at }, mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)] {
+                ui.update(&[iced::Event::Mouse(e)], mouse::Cursor::Available(at), &mut r, &mut iced::advanced::clipboard::Null, &mut out);
+            }
+            found += out.iter().filter(|m| matches!(m, Msg::Px(PxMsg::FindGame))).count();
+        }
+        assert!((3..8).contains(&found), "{found}");
+        drop(ui);
+        app.px.real = true;
         let mut ui = UserInterface::build(app.pixel_card(), Size::new(1110.0, 900.0), Cache::new(), &mut r);
         let mut click = |x: f32, y: f32| {
             let at = Point::new(x, y);

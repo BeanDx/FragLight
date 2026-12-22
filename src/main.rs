@@ -24,6 +24,7 @@ mod glide;
 mod shift;
 mod overlay;
 mod pixel_view;
+mod player;
 mod profile_view;
 mod render_view;
 mod s3d;
@@ -620,6 +621,9 @@ impl App {
                 if self.s3d_open() {
                     return self.s3d_update(s3d::S3Msg::Play);
                 }
+                if self.tab == 4 && self.gl_open() {
+                    return self.gallery_update(gallery_view::GMsg::Play);
+                }
             }
                 // "Open" in a notification: bring the app window forward, on Home
             Msg::ToastPoll => {
@@ -639,7 +643,7 @@ impl App {
                     return self.profile_update(profile_view::PMsg::FriendsClose);
                 }
                 if self.tab == 4 && self.gl_open() {
-                    return self.gallery_update(gallery_view::GMsg::Close);
+                    return self.gallery_update(gallery_view::GMsg::Escape);
                 }
                 if self.sk.picker.is_some() {
                     self.sk.picker = None;
@@ -651,6 +655,7 @@ impl App {
             Msg::Tab(i) => {
                 self.now = Instant::now();
                 if i != self.tab {
+                    self.gl.stop();
                     self.tab = i;
                     self.shown = self.now;
                     self.ink_y.go(tab_y(i), self.now);
@@ -713,12 +718,18 @@ impl App {
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape), .. }) => {
                     Some(Msg::Escape)
                 }
-                // arrows flip through clips in the Highlights viewer (without an open viewer they do nothing)
+                // arrows flip through clips in the Highlights viewer or seek in the playing one, F is full screen
+                // (without an open viewer they do nothing)
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::KeyF), repeat: false, modifiers, .. })
+                    if status == iced::event::Status::Ignored && modifiers.is_empty() =>
+                {
+                    Some(Msg::Gl(gallery_view::GMsg::Full))
+                }
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowLeft), .. }) => {
-                    Some(Msg::Gl(gallery_view::GMsg::Step(-1)))
+                    Some(Msg::Gl(gallery_view::GMsg::Arrow(-1)))
                 }
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowRight), .. }) => {
-                    Some(Msg::Gl(gallery_view::GMsg::Step(1)))
+                    Some(Msg::Gl(gallery_view::GMsg::Arrow(1)))
                 }
                 _ => None,
             }),
@@ -1371,7 +1382,7 @@ impl App {
 }
 
     /// tiny-skia (CPU rendering) redraws heavily blurred shadows with artifacts, so it gets none
-fn cpu_render() -> bool {
+pub(crate) fn cpu_render() -> bool {
     static CPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CPU.get_or_init(|| std::env::var("ICED_BACKEND").is_ok_and(|v| v == "tiny-skia"))
 }

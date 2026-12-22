@@ -43,8 +43,10 @@ pub const GAME_GAIN: f32 = 8.0;
 /// Track volume next to the game
 pub const MUSIC_VOL: f32 = 0.10;
 
+/// The player's Terraria has the real track, otherwise it's our own one
 pub fn music_file(track: u32) -> PathBuf {
-    res_dir().join("sounds").join(format!("music_{}.wav", track.clamp(1, 2)))
+    let name = format!("music_{}.wav", track.clamp(1, 2));
+    super::terraria::ready().map(|d| d.join(&name)).filter(|f| f.exists()).unwrap_or_else(|| res_dir().join("sounds").join(name))
 }
 
 /// Game settings the HUD is drawn for: the frame sits around the radar of exactly this size
@@ -393,7 +395,8 @@ fn fits(e: &Entry, file: &Path) -> bool {
     fs::metadata(file).is_ok_and(|m| m.len() + 4 <= e.len as u64)
 }
 
-fn models_and_sounds(out: &mut Out, res: &Path, parts: Parts) -> Result<(), String> {
+/// real: folder with sounds of the player's Terraria (terraria.rs), ours are used without it
+fn models_and_sounds(out: &mut Out, res: &Path, parts: Parts, real: Option<&Path>) -> Result<(), String> {
     let set: Set = fs::read(res.join("set.json")).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())).map_err(|e| format!("set.json: {e}"))?;
     if parts.weapons {
         for (path, file) in &set.models {
@@ -408,7 +411,8 @@ fn models_and_sounds(out: &mut Out, res: &Path, parts: Parts) -> Result<(), Stri
         let game = res.join("game");
         for (ours, paths) in &set.sounds {
             // a short version for game files smaller than our sound: step1 → step_s
-            let files = [ours.clone(), format!("{}_s", ours.trim_end_matches(|c: char| c.is_ascii_digit()))].map(|n| game.join(format!("{n}.vsnd_c")));
+            let names = [ours.clone(), format!("{}_s", ours.trim_end_matches(|c: char| c.is_ascii_digit()))];
+            let files: Vec<PathBuf> = real.into_iter().chain([game.as_path()]).flat_map(|d| names.iter().map(move |n| d.join(format!("{n}.vsnd_c")))).collect();
             for p in paths {
                 let path = format!("{p}.vsnd_c");
                 match out.pak.index.get(&path).and_then(|e| files.iter().find(|f| fits(e, f)).map(|f| (e, f))) {
@@ -459,7 +463,9 @@ pub fn prepare(cs2: &str, parts: Parts) -> Result<PathBuf, String> {
     fs::copy(res.join("pixelhook.dll"), &hook).map_err(|e| format!("pixelhook.dll: {e}"))?;
     let pak = Pak::open(&csgo)?;
     let mut out = Out { pak: &pak, dir: dir.join("hud"), cfg: String::new(), skipped: Vec::new() };
-    models_and_sounds(&mut out, &res, parts)?;
+    let real = if parts.sounds { super::terraria::unpack() } else { None };
+    log::info!("pixel world: sounds from {}", real.as_deref().unwrap_or(&res).display());
+    models_and_sounds(&mut out, &res, parts, real.as_deref())?;
     if parts.weapons {
         let mats = csgo.join("materials").join("clipforge");
         fs::create_dir_all(&mats).map_err(|e| e.to_string())?;
@@ -612,7 +618,9 @@ mod tests {
         let pak = Pak::open(&csgo).unwrap();
         let parts = Parts { weapons: true, hud: true, sounds: true };
         let mut out = Out { pak: &pak, dir: dir.clone(), cfg: String::new(), skipped: Vec::new() };
-        models_and_sounds(&mut out, &res, parts).unwrap();
+        let real = crate::rec::terraria::unpack();
+        models_and_sounds(&mut out, &res, parts, real.as_deref()).unwrap();
+        println!("sounds from {real:?}, {} of its files used", real.as_ref().map_or(0, |d| out.cfg.matches(&*d.to_string_lossy()).count()));
         let r = hud(&mut out, &res, parts);
         println!("{} replaced, skipped {:?} {r:?}", out.cfg.lines().count(), out.skipped);
         fs::write(dir.join("pixel.cfg"), &out.cfg).unwrap();

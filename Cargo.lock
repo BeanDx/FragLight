@@ -745,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "clipforge-core"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "base64 0.22.1",
  "bzip2",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "clipforge-native"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "arboard",
  "bytemuck",
@@ -776,6 +776,7 @@ dependencies = [
  "iced",
  "iced_runtime",
  "image",
+ "log",
  "rfd",
  "serde_json",
  "windows-sys 0.60.2",

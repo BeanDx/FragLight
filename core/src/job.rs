@@ -442,6 +442,10 @@ pub fn start(inp: Input, sink: Sink, stage: &dyn Fn(String), stop: &AtomicBool) 
     }
     stage(t!("closing CS2...").into());
     crate::rec::render::close_cs2()?;
+    if inp.clip.fx.pixel {
+        // the job below takes the music from there
+        crate::rec::terraria::unpack();
+    }
     let stamp = stamp();
     let work = PathBuf::from(&inp.out).join(".clipforge_tmp").join(&stamp);
     let (n, src) = (clips.len(), &src);

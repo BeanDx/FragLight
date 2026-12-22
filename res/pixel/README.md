@@ -3,6 +3,8 @@
 Files of the "Pixel world" recording mode (core/src/rec/pixel.rs): pixel-art weapons, a retro HUD and sounds.
 The look is inspired by Terraria. All pictures and sounds here are made from scratch, no files are taken from that game;
 one line of HUD text ("A horrible chill goes down your spine...") is a nod to it.
+If the player has Terraria on the PC, the app reads its sounds and two tracks from there and uses them instead of
+`game/` and `sounds/` (core/src/rec/terraria.rs). They stay on that PC: never put them here, they belong to the game's authors.
 
 - `pixelhook.dll`: swaps files inside CS2 while a demo is being recorded, source in `pixelhook/`.
   Works only in a game started with `-insecure`; nothing in the CS2 folder is overwritten
