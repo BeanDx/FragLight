@@ -170,7 +170,7 @@ impl App {
         if self.picked_n() > 0 { self.demo.step.min(STEPS.len() - 1) } else { 0 }
     }
 
-    fn save_clip(&mut self, sw: Option<(u8, bool)>) {
+    pub(crate) fn save_clip(&mut self, sw: Option<(u8, bool)>) {
         if let Some((id, on)) = sw {
             self.switch_to(id, on);
         }
@@ -289,6 +289,7 @@ impl App {
                 };
                 on_list(
                     &[
+                        (fx.pixel, t!("pixel world")),
                         (fx.potato, t!("potato")),
                         (fx.rtx && !fx.ultra, t!("cinematic look")),
                         (fx.rtx && fx.ultra, t!("max quality")),
@@ -298,7 +299,7 @@ impl App {
                         (fx.hs_zoom, t!("HS zoom")),
                         (fx.edit_fx, t!("edit pack")),
                         (fx.xray, "x-ray"),
-                        (fx.hud != "full", hud),
+                        (fx.hud_mode() != "full", hud),
                         (fx.keys, t!("keys")),
                     ],
                     t!("no effects"),
@@ -662,16 +663,16 @@ impl App {
 
         let hud = row(HUD_MODES.iter().enumerate().map(|(i, (id, name, _))| self.pill(H::St(HV_HUD + i as u32), clipforge_core::i18n::tr(name), fx.hud == *id, Msg::Clip(CMsg::Hud(id))))).spacing(8);
         let hud_help = HUD_MODES.iter().find(|m| m.0 == fx.hud).map_or("", |m| clipforge_core::i18n::tr(m.2));
+        let hud: Element<Msg> = if fx.pixel_parts().hud { crate::pixel_view::hud_note() } else { column![hud, text(hud_help).size(12.5).color(col(DIM))].spacing(10).into() };
         let hud_block = column![
             sub(t!("game HUD"), t!("Which parts of the game HUD show up in the recording.")),
             hud,
-            text(hud_help).size(12.5).color(col(DIM)),
             self.fx_switch(FxFlag::Keys, t!("Keys and speed"), t!("WASD, mouse and player speed on the left of the screen, so counter-strafing shows")),
         ]
         .spacing(10);
 
         let body = column![gfx_block, sep(), toggles, sep(), hud_block].spacing(18);
-        self.card(t!("Effects"), self.step_sum(2), body, Length::Fill)
+        column![self.pixel_card(), self.card(t!("Effects"), self.step_sum(2), body, Length::Fill)].spacing(16).into()
     }
 
     /// Camera step: replays from the victims' eyes

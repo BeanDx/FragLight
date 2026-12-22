@@ -5,6 +5,7 @@
 extern crate clipforge_core;
 
 mod anim;
+mod aspect;
 mod archive_view;
 mod bodycam_view;
 mod demo_view;
@@ -22,6 +23,7 @@ mod reveal;
 mod glide;
 mod shift;
 mod overlay;
+mod pixel_view;
 mod profile_view;
 mod render_view;
 mod s3d;
@@ -151,6 +153,7 @@ pub enum Msg {
     Archive(archive_view::AMsg),
     Demo(demo_view::DMsg),
     Clip(studio::CMsg),
+    Px(pixel_view::PxMsg),
     Skin(skins_view::SkMsg),
     Render(render_view::RMsg),
     Hist(history_view::HMsg),
@@ -279,6 +282,7 @@ struct App {
     arc: archive_view::ArcUi,
     demo: demo_view::DemoUi,
     clip: clipforge_core::clip::ClipSettings,
+    px: pixel_view::PxUi,
     sk: skins_view::SkUi,
     rend: render_view::RenderUi,
     hist: history_view::HistUi,
@@ -336,6 +340,7 @@ impl App {
             arc: archive_view::ArcUi::load(),
             demo: demo_view::DemoUi::default(),
             clip: clipforge_core::clip::ClipSettings::default(),
+            px: pixel_view::PxUi::default(),
             sk: skins_view::SkUi::default(),
             rend: render_view::RenderUi::default(),
             hist: history_view::HistUi::load(),
@@ -466,7 +471,9 @@ impl App {
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
-        if !matches!(msg, Msg::Frame(_) | Msg::Sample(_) | Msg::ToastPoll | Msg::Gsi(_) | Msg::Lobby(_) | Msg::Refreshed(_) | Msg::Setup(setup_view::SuMsg::Poll) | Msg::Upd(update_view::UMsg::Poll) | Msg::Render(render_view::RMsg::Poll)) {
+        if !matches!(msg, Msg::Frame(_) | Msg::Sample(_) | Msg::ToastPoll | Msg::Gsi(_) | Msg::Lobby(_) | Msg::Refreshed(_) | Msg::Setup(setup_view::SuMsg::Poll) | Msg::Upd(update_view::UMsg::Poll) | Msg::Render(render_view::RMsg::Poll))
+            && !matches!(msg, Msg::Px(pixel_view::PxMsg::Tick(_) | pixel_view::PxMsg::Shot(..) | pixel_view::PxMsg::Move(_)))
+         {
             self.now = Instant::now();
             self.poke = self.now;
         }
@@ -481,6 +488,7 @@ impl App {
             Msg::Sample(_) => {
                 self.now = Instant::now();
                 self.sample = self.meter.sample();
+                self.px_hush();
             }
             Msg::Focus(f) => {
                 self.now = Instant::now();
@@ -595,6 +603,7 @@ impl App {
                 return Task::batch([t, self.sk_sync(), open]);
             }
             Msg::Clip(m) => return self.clip_update(m),
+            Msg::Px(m) => return self.px_update(m),
             Msg::Skin(m) => return self.skin_update(m),
             Msg::Render(m) => {
                 let t = self.render_update(m);
@@ -725,6 +734,9 @@ impl App {
         }
         subs.push(self.upd_sub());
         if let Some(s) = self.hist_sub() {
+            subs.push(s);
+        }
+        if let Some(s) = self.px_sub() {
             subs.push(s);
         }
         if let Some(s) = self.bc_sub() {

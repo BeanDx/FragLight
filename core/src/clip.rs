@@ -27,6 +27,23 @@ pub struct Fx {
     pub rtx: bool,
     pub ultra: bool,
     pub potato: bool,
+    /// Pixel world (rec/pixel.rs) and its parts
+    pub pixel: bool,
+    pub pixel_weapons: bool,
+    pub pixel_hud: bool,
+    pub pixel_sounds: bool,
+    /// 0: no music, otherwise the track number
+    pub pixel_track: u32,
+}
+
+impl Fx {
+    pub fn pixel_parts(&self) -> crate::rec::pixel::Parts {
+        crate::rec::pixel::Parts { weapons: self.pixel && self.pixel_weapons, hud: self.pixel && self.pixel_hud, sounds: self.pixel && self.pixel_sounds }
+    }
+    /// HUD of the recording: the pixel one is drawn over the game's own full HUD
+    pub fn hud_mode(&self) -> &str {
+        if self.pixel_parts().hud { "full" } else { &self.hud }
+    }
 }
 
 impl Default for Fx {
@@ -50,6 +67,11 @@ impl Default for Fx {
             rtx: false,
             ultra: false,
             potato: false,
+            pixel: false,
+            pixel_weapons: true,
+            pixel_hud: true,
+            pixel_sounds: true,
+            pixel_track: 1,
         }
     }
 }

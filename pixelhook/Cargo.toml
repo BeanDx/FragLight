@@ -1,0 +1,14 @@
+[package]
+name = "pixelhook"
+version = "0.1.0"
+edition = "2021"
+
+# built on its own: cargo build --release, then copy pixelhook.dll to res/pixel
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = 2
+strip = true

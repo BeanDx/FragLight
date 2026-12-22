@@ -774,6 +774,7 @@ dependencies = [
  "glam",
  "gltf",
  "iced",
+ "iced_runtime",
  "image",
  "rfd",
  "serde_json",

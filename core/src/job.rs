@@ -4,7 +4,7 @@
 //
 // "FragLight HUD" and key frames are drawn by hud.rs; the spawn fly-around ("post-round reaction") is an
 // HLAE camera path built from the player's position (cine.cjs). Clips can come from several demos (a reel,
-// reel.rs), each with its own player, roster and skins, all recorded in one CS2 session. Music isn't supported yet.
+// reel.rs), each with its own player, roster and skins, all recorded in one CS2 session. The only music so far is the Pixel world tracks (rec/pixel.rs).
 use crate::clip::{ClipSettings, GAP};
 use crate::demo::{Clip, Hurt, Member, Parsed};
 use crate::rec::host::Sink;
@@ -336,6 +336,13 @@ impl Input {
         let (_, crf) = crate::clip::bitrate(r.0);
         let crf = if self.ultra() { crf.saturating_sub(2).max(12) } else { crf };
         let (vi, vh) = self.sources.first().map_or((0, 0), |s| s.voice(&cs.voice));
+        let px = fx.pixel_parts();
+        let music = (fx.pixel && fx.pixel_track > 0).then(|| {
+            json!({
+                "path": crate::rec::pixel::music_file(fx.pixel_track), "offset": 0.0, "flow": true,
+                "musicVol": crate::rec::pixel::MUSIC_VOL, "gameVol": 1.0,
+            })
+        });
         json!({
             "demo": demo, "hlae": hlae, "cs2": self.cs2, "out": self.out,
             "clips": clips,
@@ -346,8 +353,9 @@ impl Input {
             "replayVoice": fx.replay_voice, "replayMark": fx.replay_mark,
             "gpuEncoder": if cs.use_gpu { self.gpu.clone() } else { None },
             "slowmo": fx.slowmo, "damage": fx.damage, "xray": fx.xray, "hideDemoUi": fx.hide_demo_ui, "potato": fx.potato,
-            "hud": fx.hud, "keys": fx.keys,
-            "stamp": stamp, "music": null, "reuseLast": false,
+            "hud": fx.hud_mode(), "keys": fx.keys,
+            "pixel": { "weapons": px.weapons, "hud": px.hud, "sounds": px.sounds },
+            "stamp": stamp, "music": music, "reuseLast": false,
             "killFlash": fx.kill_flash, "flashColor": fx.flash_color, "hsZoom": fx.hs_zoom,
             "editFx": fx.edit_fx,
             "startKey": self.start_key,
@@ -516,7 +524,7 @@ pub fn start(inp: Input, sink: Sink, stage: &dyn Fn(String), stop: &AtomicBool) 
     stopped()?;
 
     // ClipForge HUD and keys: frames for every clip in hud_N next to the recording
-    let panels = inp.clip.fx.hud == "match";
+    let panels = inp.clip.fx.hud_mode() == "match";
     if panels || inp.clip.fx.keys {
         stage(t!("preparing HUD...").into());
         let mode = [panels.then_some("hud"), inp.clip.fx.keys.then_some("keys")].into_iter().flatten().collect::<Vec<_>>().join(",");
@@ -561,6 +569,8 @@ mod tests {
         let mut cs = ClipSettings::default();
         cs.voice = "team".into();
         cs.fx.voice_tail = true;
+        cs.fx.hud = "match".into();
+        cs.fx.pixel = true;
         let c = Clip {
             steamid: "76561198000000001".into(),
             name: "me".into(),
@@ -605,6 +615,8 @@ mod tests {
         assert!(cl[1]["tail"].is_object() && cl[0]["tail"].is_null());
         assert_eq!(inp.sources[0].voice("team"), (1 << 3, 0));
         let j = inp.job("x.dem", "h", "s", cl);
+        // the pixel HUD needs the game's full one under it
+        assert_eq!((&j["hud"], &j["pixel"]["hud"]), (&json!("full"), &json!(true)));
         let _: crate::rec::render::Job = serde_json::from_value(j).expect("render.rs reads the job");
     }
 

@@ -54,6 +54,7 @@ fs.copyFileSync(exe, path.join(stage, "FragLight.exe"));
 for (const [from, to] of [
   [path.join(ROOT, "res", "parser"), "parser"],
   [path.join(ROOT, "res", "sky"), "sky"],
+  [path.join(ROOT, "res", "pixel"), "pixel"],
   [path.join(ROOT, "res", "pov"), "pov"],
   [path.join(ROOT, "ue", "CS2Cine"), path.join("ue", "CS2Cine")],
 ]) {

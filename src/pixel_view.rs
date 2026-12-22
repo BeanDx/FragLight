@@ -1,0 +1,646 @@
+// Pixel world card on the Effects step: what the mode does is shown on a real moment recorded twice,
+// with the mode and without, with a divider that follows the mouse. Frames and sounds of the preview are
+// in res/pixel/preview: <scene>.mjpg is JPEG frames in a row, the plain picture above the pixel one.
+use crate::{ACC, DIM, H, INK_DARK, LINE_HI, MONO, MONO_B, Msg, TEXT};
+use crate::{App, blocking, ca, col, fade, grad, mix, white};
+use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
+use iced::widget::image::Handle;
+use iced::widget::{Space, column, container, mouse_area, row, space, stack, text};
+use iced::{Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Size, Subscription, Task, Theme, mouse};
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const SCENES: [(&str, &str); 3] = [("rifle", "Rifle"), ("pistol", "Pistol"), ("sword", "Sword")];
+const FPS: f32 = 15.0;
+const TICK: Duration = Duration::from_millis(33);
+const RADIUS: f32 = 14.0;
+/// sounds of the preview and the music tracks
+const RATE: u32 = 32_000;
+/// loudness of the preview next to the rest of the system
+const VOLUME: f32 = 0.7;
+
+// hover ids: H::St(..)
+const HV_SCENE: u32 = 120; // +i
+const HV_TRACK: u32 = 130; // +i
+const HV_SOUND: u32 = 140;
+// switches: H::Switch(..)
+const SW_ON: u8 = 60;
+const SW_PART: u8 = 61; // +i
+
+pub struct Scene {
+    data: Vec<u8>,
+    frames: Vec<Range<usize>>,
+    plain: Vec<i16>,
+    pixel: Vec<i16>,
+}
+
+impl std::fmt::Debug for Scene {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Scene({} frames)", self.frames.len())
+    }
+}
+
+impl Scene {
+    fn secs(&self) -> f32 {
+        self.frames.len() as f32 / FPS
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PxMsg {
+    Tick(Instant),
+    /// None: the files aren't there, the card works without a preview
+    Loaded(Option<Arc<Vec<Scene>>>),
+    Shot(usize, usize, Option<(Handle, Handle)>),
+    /// the divider follows the cursor: 0..1 of the width
+    Move(f32),
+    Leave,
+    Scene(usize),
+    Sound,
+    On(bool),
+    Part(u8, bool),
+    Track(u32),
+}
+
+#[derive(Default)]
+pub struct PxUi {
+    scenes: Option<Arc<Vec<Scene>>>,
+    asked: bool,
+    missing: bool,
+    scene: usize,
+    from: Option<Instant>,
+    last: Option<Instant>,
+    /// scene, frame, the plain picture and the pixel one
+    shot: Option<(usize, usize, Handle, Handle)>,
+    decoding: bool,
+    /// the cursor is over the preview and holds the divider
+    held: bool,
+    /// where the divider is, 0..1
+    split: f32,
+    /// seconds the preview has been running, for the idle sway
+    clock: f32,
+    sound: bool,
+    /// the music goes on from scene to scene
+    music_from: Option<Instant>,
+}
+
+/// JPEG frames in a row: FF D8 … FF D9. Inside a frame FF is always followed by 00 or a restart marker
+fn split_frames(b: &[u8]) -> Vec<Range<usize>> {
+    let (mut out, mut start, mut i) = (Vec::new(), 0, 0);
+    while i + 1 < b.len() {
+        match (b[i], b[i + 1]) {
+            (0xff, 0xd8) => start = i,
+            (0xff, 0xd9) => {
+                out.push(start..i + 2);
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// 16-bit samples of a wav, both channels in turn
+fn wav_samples(b: &[u8]) -> Vec<i16> {
+    let mut p = 12;
+    while p + 8 <= b.len() {
+        let len = u32::from_le_bytes([b[p + 4], b[p + 5], b[p + 6], b[p + 7]]) as usize;
+        if &b[p..p + 4] == b"data" {
+            return b[p + 8..(p + 8 + len).min(b.len())].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+        }
+        p += 8 + len + (len & 1);
+    }
+    Vec::new()
+}
+
+fn to_wav(pcm: &[i16]) -> Vec<u8> {
+    let size = (pcm.len() * 2) as u32;
+    let mut w = Vec::with_capacity(44 + size as usize);
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + size).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&2u16.to_le_bytes());
+    w.extend_from_slice(&RATE.to_le_bytes());
+    w.extend_from_slice(&(RATE * 4).to_le_bytes());
+    w.extend_from_slice(&4u16.to_le_bytes());
+    w.extend_from_slice(&16u16.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&size.to_le_bytes());
+    for v in pcm {
+        w.extend_from_slice(&v.to_le_bytes());
+    }
+    w
+}
+
+/// The game's sound from the given second on, with the track under it. The track is mixed as in the recording
+fn mix_sound(game: &[i16], from: f32, music: &[i16], music_from: f32) -> Vec<i16> {
+    let at = |s: f32| (s.max(0.0) * RATE as f32) as usize * 2;
+    let game = &game[at(from).min(game.len())..];
+    let m0 = at(music_from);
+    game.iter()
+        .enumerate()
+        .map(|(i, g)| {
+            let m = if music.is_empty() { 0.0 } else { music[(m0 + i) % music.len()] as f32 * clipforge_core::rec::pixel::MUSIC_VOL };
+            ((*g as f32 + m) * VOLUME).clamp(-32768.0, 32767.0) as i16
+        })
+        .collect()
+}
+
+fn load() -> Option<Arc<Vec<Scene>>> {
+    let dir = clipforge_core::rec::pixel::res_dir().join("preview");
+    let wav = |n: String| std::fs::read(dir.join(n)).map(|b| wav_samples(&b)).unwrap_or_default();
+    let mut out = Vec::new();
+    for (name, _) in SCENES {
+        let data = std::fs::read(dir.join(format!("{name}.mjpg"))).ok()?;
+        let frames = split_frames(&data);
+        if frames.is_empty() {
+            return None;
+        }
+        out.push(Scene { data, frames, plain: wav(format!("{name}_plain.wav")), pixel: wav(format!("{name}_pixel.wav")) });
+    }
+    Some(Arc::new(out))
+}
+
+fn decode(jpg: &[u8]) -> Option<(Handle, Handle)> {
+    let img = image::load_from_memory_with_format(jpg, image::ImageFormat::Jpeg).ok()?.into_rgba8();
+    let (w, h) = (img.width(), img.height() / 2);
+    let mut top = img.into_raw();
+    let mut low = top.split_off((w * h * 4) as usize);
+    low.truncate((w * h * 4) as usize);
+    Some((Handle::from_rgba(w, h, top), Handle::from_rgba(w, h, low)))
+}
+
+/// Plays a sound from memory in the background; an empty one stops what's playing
+#[cfg(windows)]
+fn play(wav: Vec<u8>) {
+    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+    // Windows reads the buffer while the sound plays, so the old one may go only after it's stopped
+    static NOW: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+    let mut now = NOW.lock().unwrap();
+    unsafe {
+        PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0);
+        *now = wav;
+        if !now.is_empty() {
+            PlaySoundW(now.as_ptr().cast(), std::ptr::null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+        }
+    }
+}
+#[cfg(not(windows))]
+fn play(_: Vec<u8>) {}
+
+impl App {
+    /// The preview runs only while it's on screen; in the background it just gets its first frame
+    fn px_shown(&self) -> bool {
+        self.tab == 1 && self.wz_step() == 2 && !self.px.missing && (self.focused || self.px.shot.is_none())
+    }
+
+    pub(crate) fn px_sub(&self) -> Option<Subscription<Msg>> {
+        self.px_shown().then(|| iced::time::every(TICK).map(|t| Msg::Px(PxMsg::Tick(t))))
+    }
+
+    /// Called every second: the preview went off screen, so its sound stops too
+    pub(crate) fn px_hush(&mut self) {
+        if self.px.sound && !self.px_shown() {
+            self.px.sound = false;
+            play(Vec::new());
+        }
+    }
+
+    fn px_sound(&mut self) {
+        let (px, fx) = (&mut self.px, &self.clip.fx);
+        let (true, Some(sc)) = (px.sound, px.scenes.as_ref().and_then(|s| s.get(px.scene))) else { return play(Vec::new()) };
+        let now = Instant::now();
+        let from = px.from.map_or(0.0, |t| (now - t).as_secs_f32());
+        let started = *px.music_from.get_or_insert(now);
+        let music = match fx.pixel_track {
+            0 => Vec::new(),
+            n => std::fs::read(clipforge_core::rec::pixel::music_file(n)).map(|b| wav_samples(&b)).unwrap_or_default(),
+        };
+        let game = if fx.pixel_sounds { &sc.pixel } else { &sc.plain };
+        play(to_wav(&mix_sound(game, from, &music, (now - started).as_secs_f32())));
+    }
+
+    fn px_go(&mut self, scene: usize) {
+        self.px.scene = scene;
+        self.px.from = Some(Instant::now());
+        if self.px.sound {
+            self.px_sound();
+        }
+    }
+
+    pub(crate) fn px_update(&mut self, m: PxMsg) -> Task<Msg> {
+        match m {
+            PxMsg::Tick(t) => {
+                self.now = t;
+                let on = self.clip.fx.pixel;
+                let px = &mut self.px;
+                if !px.asked {
+                    px.asked = true;
+                    px.split = 0.5;
+                    return Task::perform(blocking(load), |s| Msg::Px(PxMsg::Loaded(s)));
+                }
+                let Some(scenes) = px.scenes.clone() else { return Task::none() };
+                let dt = px.last.map_or(0.0, |l| (t - l).as_secs_f32());
+                px.last = Some(t);
+                // after a pause (another step, another window) the scene goes on from its start
+                if dt > 0.5 {
+                    self.px_go(self.px.scene);
+                    return Task::none();
+                }
+                px.clock += dt;
+                // idle: sways while the mode is off, the whole picture is pixel once it's on
+                if !px.held {
+                    let to = if on { 0.0 } else { 0.5 + 0.3 * (px.clock * 0.9).sin() };
+                    px.split += (to - px.split) * (1.0 - (-dt * 7.0).exp());
+                }
+                let sec = px.from.map_or(0.0, |f| (t - f).as_secs_f32());
+                if sec >= scenes[px.scene].secs() {
+                    let next = (px.scene + 1) % scenes.len();
+                    self.px_go(next);
+                    return Task::none();
+                }
+                let (s, k) = (px.scene, (sec * FPS) as usize);
+                if px.decoding || px.shot.as_ref().is_some_and(|x| (x.0, x.1) == (s, k)) {
+                    return Task::none();
+                }
+                px.decoding = true;
+                return Task::perform(blocking(move || decode(&scenes[s].data[scenes[s].frames[k].clone()])), move |p| Msg::Px(PxMsg::Shot(s, k, p)));
+            }
+            PxMsg::Loaded(s) => {
+                self.px.missing = s.is_none();
+                self.px.scenes = s;
+                self.px.from = Some(Instant::now());
+            }
+            PxMsg::Shot(s, k, pair) => {
+                self.px.decoding = false;
+                if let Some((a, b)) = pair {
+                    self.px.shot = Some((s, k, a, b));
+                }
+            }
+            PxMsg::Move(x) => {
+                self.px.held = true;
+                self.px.split = x;
+            }
+            PxMsg::Leave => self.px.held = false,
+            PxMsg::Scene(i) => self.px_go(i),
+            PxMsg::Sound => {
+                self.px.sound = !self.px.sound;
+                self.px.music_from = None;
+                self.px_go(self.px.scene);
+                if !self.px.sound {
+                    play(Vec::new());
+                }
+            }
+            PxMsg::On(on) => {
+                self.clip.fx.pixel = on;
+                // clicked on the picture: let it show the result instead of holding the divider at the cursor
+                self.px.held = false;
+                self.save_clip(Some((SW_ON, on)));
+            }
+            PxMsg::Part(i, on) => {
+                let fx = &mut self.clip.fx;
+                *[&mut fx.pixel_weapons, &mut fx.pixel_hud, &mut fx.pixel_sounds][i as usize] = on;
+                self.save_clip(Some((SW_PART + i, on)));
+                if self.px.sound && i == 2 {
+                    self.px_sound();
+                }
+            }
+            PxMsg::Track(n) => {
+                self.clip.fx.pixel_track = n;
+                self.save_clip(None);
+                // a picked track is played right away
+                if n > 0 && !self.px.missing {
+                    self.px.sound = true;
+                    self.px.music_from = None;
+                }
+                if self.px.sound {
+                    self.px_sound();
+                }
+            }
+        }
+        Task::none()
+    }
+
+    fn px_preview(&self) -> Element<'_, Msg> {
+        let px = &self.px;
+        let Some((_, _, plain, pixel)) = &px.shot else {
+            return container(text(t!("loading the preview...")).font(MONO).size(12).color(col(DIM))).center(Length::Fill).style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.3))),
+                border: Border { color: col(LINE_HI), width: 1.0, radius: RADIUS.into() },
+                ..Default::default()
+            }).into();
+        };
+        let pic = Canvas::new(Pair { plain: plain.clone(), pixel: pixel.clone(), split: px.split }).width(Length::Fill).height(Length::Fill);
+        let on = self.ease((2, H::Switch(SW_ON)), self.clip.fx.pixel, 0.4);
+        let marks = Canvas::new(Marks { split: px.split, on }).width(Length::Fill).height(Length::Fill);
+        let over = mouse_area(stack![pic, marks])
+            .on_press(Msg::Px(PxMsg::On(!self.clip.fx.pixel)))
+            .interaction(mouse::Interaction::Pointer);
+
+        let len = px.scenes.as_ref().and_then(|s| s.get(px.scene)).map_or(1.0, Scene::secs);
+        let done = px.from.map_or(0.0, |f| self.now.saturating_duration_since(f).as_secs_f32() / len).clamp(0.0, 1.0);
+        let pills = row(SCENES.iter().enumerate().map(|(i, (_, name))| {
+            let cur = i == px.scene;
+            let hid = H::St(HV_SCENE + i as u32);
+            let (h, sl) = (self.hv(hid), self.sel(hid, cur));
+            // how far the scene has played
+            let p = if cur { done } else { 0.0 };
+            let line = container(container(Space::new()).width(46.0 * p).height(2).style(|_| crate::bg(col(ACC)))).width(46).style(|_| crate::bg(white(0.18)));
+            let b = container(column![text(clipforge_core::i18n::tr(name)).font(MONO_B).size(11.5).color(mix(fade(Color::WHITE, 0.65 + 0.35 * h), Color::WHITE, sl)), line].spacing(5).align_x(iced::Alignment::Center))
+                .padding([6, 10])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba8(12, 11, 18, 0.62 + 0.2 * sl))),
+                    border: Border { color: mix(white(0.1 + 0.1 * h), ca(ACC, 0.7), sl), width: 1.0, radius: 9.0.into() },
+                    ..Default::default()
+                });
+            mouse_area(b).on_press(Msg::Px(PxMsg::Scene(i))).on_enter(Msg::Hover(hid, true)).on_exit(Msg::Hover(hid, false)).interaction(mouse::Interaction::Pointer).into()
+        }))
+        .spacing(6);
+        let snd_id = H::St(HV_SOUND);
+        let (h, sl) = (self.hv(snd_id), self.sel(snd_id, px.sound));
+        let label = if px.sound { t!("sound is on") } else { t!("with sound") };
+        let snd = container(
+            row![Canvas::new(Bars { t: if px.sound { px.clock } else { -1.0 } }).width(14).height(12), text(label).font(MONO_B).size(11.5).color(mix(fade(Color::WHITE, 0.75 + 0.25 * h), col(INK_DARK), sl))]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+        )
+        .padding([8, 12])
+        .style(move |_| container::Style {
+            background: Some(if sl > 0.5 { grad(1.0) } else { Background::Color(Color::from_rgba8(12, 11, 18, 0.66 + 0.2 * h)) }),
+            border: Border { color: white(0.12 + 0.12 * h), width: 1.0, radius: 9.0.into() },
+            ..Default::default()
+        });
+        let snd = mouse_area(snd).on_press(Msg::Px(PxMsg::Sound)).on_enter(Msg::Hover(snd_id, true)).on_exit(Msg::Hover(snd_id, false)).interaction(mouse::Interaction::Pointer);
+        let bar = container(row![pills, space::horizontal(), snd].align_y(iced::Alignment::Center)).padding(10).width(Length::Fill).height(Length::Fill).align_y(iced::Alignment::End);
+        stack![over, bar].into()
+    }
+
+    /// The whole Pixel world card, first on the Effects step
+    pub(crate) fn pixel_card(&self) -> Element<'_, Msg> {
+        let fx = &self.clip.fx;
+        let on = fx.pixel;
+        let new = container(text(t!("NEW")).font(MONO_B).size(9.5).color(col(INK_DARK))).padding([2, 6]).style(|_| container::Style {
+            background: Some(grad(1.0)),
+            border: Border { radius: 4.0.into(), ..Default::default() },
+            ..Default::default()
+        });
+        let head = column![
+            row![text(t!("Pixel world")).font(crate::HEAD).size(20).color(Color::WHITE), new].spacing(10).align_y(iced::Alignment::Center),
+            text(t!("The clip turns into an old pixel-art game: weapons become sprites, health is drawn as hearts, shots and hits get their own sounds. Only in the recording, your CS2 stays as it is."))
+                .size(13)
+                .color(mix(col(DIM), col(TEXT), 0.35)),
+        ]
+        .spacing(8);
+        let part = |i: u8, v: bool, label: &'static str, hint: &'static str| self.switch(SW_PART + i, v, label, hint, Msg::Px(PxMsg::Part(i, !v)));
+        let tracks = row([t!("None"), t!("Track 1"), t!("Track 2")].into_iter().enumerate().map(|(i, name)| {
+            self.pill(H::St(HV_TRACK + i as u32), name, fx.pixel_track == i as u32, Msg::Px(PxMsg::Track(i as u32)))
+        }))
+        .spacing(6);
+        let parts = column![
+            part(0, fx.pixel_weapons, t!("Weapons"), t!("Every gun and knife becomes a sprite")),
+            part(1, fx.pixel_hud, t!("Hearts and HUD"), t!("Framed radar, hearts, red edges on damage")),
+            part(2, fx.pixel_sounds, t!("Sounds"), t!("Shots, hits and steps, other players' shots are quieter")),
+            row![text(t!("Music")).font(crate::UI_M).size(14).color(col(TEXT)), space::horizontal(), tracks].spacing(12).align_y(iced::Alignment::Center).padding(iced::Padding { top: 8.0, ..iced::Padding::ZERO }),
+        ]
+        .spacing(2);
+        let right = column![
+            head,
+            self.switch(SW_ON, on, t!("Record in the Pixel world"), t!("A click on the picture works too"), Msg::Px(PxMsg::On(!on))),
+            self.under(H::Switch(SW_ON), on, parts),
+        ]
+        .spacing(10);
+        let body: Element<Msg> = if self.px.missing {
+            right.into()
+        } else {
+            row![
+                container(crate::aspect::aspect(self.px_preview(), 16.0 / 9.0)).width(Length::FillPortion(17)),
+                container(right).width(Length::FillPortion(11)),
+            ]
+            .spacing(24)
+            .align_y(iced::Alignment::Center)
+            .into()
+        };
+        let glow = self.ease((3, H::Switch(SW_ON)), on, 0.4);
+        container(body)
+            .padding(18)
+            .width(Length::Fill)
+            .style(move |_| {
+                let mut st = crate::card_style(1.0, 0.0);
+                st.border.color = mix(st.border.color, ca(ACC, 0.6), glow);
+                st.shadow = crate::sh(iced::Shadow { color: mix(Color::from_rgba(0.0, 0.0, 0.0, 0.25), ca(ACC, 0.28), glow), offset: iced::Vector::new(0.0, 14.0 * (1.0 - glow)), blur_radius: 34.0 });
+                st
+            })
+            .into()
+    }
+}
+
+/// Left of the divider the usual game, right of it the pixel one
+struct Pair {
+    plain: Handle,
+    pixel: Handle,
+    split: f32,
+}
+
+impl canvas::Program<Msg> for Pair {
+    type State = ();
+    fn draw(&self, _: &(), r: &Renderer, _: &Theme, b: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
+        let mut f = Frame::new(r, b.size());
+        let x = (self.split * b.width).round();
+        let full = Rectangle::with_size(b.size());
+        let mut half = |h: &Handle, x0: f32, x1: f32| {
+            if x1 - x0 < 0.5 {
+                return;
+            }
+            // only the outer corners are round. The image shader of iced 0.14 takes the corners mirrored
+            // (left ↔ right, top ↔ bottom), hence the swap
+            let (r, l) = (if x0 <= 0.0 { RADIUS } else { 0.0 }, if x1 >= b.width { RADIUS } else { 0.0 });
+            let radius = iced::border::Radius { top_left: l, bottom_left: l, top_right: r, bottom_right: r };
+            let img = iced::advanced::image::Image { border_radius: radius, ..iced::advanced::image::Image::new(h.clone()) };
+            f.with_clip(Rectangle { x: x0, y: 0.0, width: x1 - x0, height: b.height }, |f| {
+                f.draw_image(full, img);
+            });
+        };
+        half(&self.plain, 0.0, x);
+        half(&self.pixel, x, b.width);
+        vec![f.into_geometry()]
+    }
+}
+
+/// Everything over the picture: the divider with a pixel heart, names of the halves, the frame
+struct Marks {
+    split: f32,
+    on: f32,
+}
+
+const HEART: [&str; 8] = [".kk...kk.", "krrk.krrk", "krwrkrrrk", "krrrrrrrk", ".krrrrrk.", "..krrrk..", "...krk...", "....k...."];
+
+impl canvas::Program<Msg> for Marks {
+    /// whether the cursor was inside
+    type State = bool;
+    fn update(&self, inside: &mut bool, e: &iced::Event, b: Rectangle, cursor: mouse::Cursor) -> Option<canvas::Action<Msg>> {
+        if !matches!(e, iced::Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft)) {
+            return None;
+        }
+        let at = cursor.position_in(b);
+        let was = std::mem::replace(inside, at.is_some());
+        match at {
+            Some(p) => Some(canvas::Action::publish(Msg::Px(PxMsg::Move((p.x / b.width).clamp(0.0, 1.0))))),
+            None if was => Some(canvas::Action::publish(Msg::Px(PxMsg::Leave))),
+            None => None,
+        }
+    }
+    fn draw(&self, _: &bool, r: &Renderer, _: &Theme, b: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
+        let mut f = Frame::new(r, b.size());
+        let (w, h) = (b.width, b.height);
+        let x = (self.split * w).round();
+        // at the edges the divider leaves the picture alone
+        let a = (x.min(w - x) / 26.0).clamp(0.0, 1.0);
+        if a > 0.0 {
+            for (wd, al) in [(10.0, 0.10), (6.0, 0.18), (2.0, 1.0)] {
+                f.fill_rectangle(Point::new(x - wd / 2.0, 0.0), Size::new(wd, h), if wd > 2.0 { ca(ACC, al * a) } else { fade(Color::WHITE, al * a) });
+            }
+            let c = Point::new(x, h * 0.5);
+            f.fill(&Path::circle(c, 19.0), Color::from_rgba8(14, 12, 22, 0.94 * a));
+            f.stroke(&Path::circle(c, 19.0), Stroke::default().with_width(2.0).with_color(fade(Color::WHITE, a)));
+            let px = 2.5;
+            for (j, line) in HEART.iter().enumerate() {
+                for (i, ch) in line.bytes().enumerate() {
+                    let color = match ch {
+                        b'k' => 0x5a0f1a,
+                        b'r' => 0xe0263c,
+                        b'w' => 0xffd9d0,
+                        _ => continue,
+                    };
+                    f.fill_rectangle(Point::new(c.x - 4.5 * px + i as f32 * px, c.y - 3.7 * px + j as f32 * px), Size::new(px, px), fade(col(color), a));
+                }
+            }
+        }
+        // names of the halves stay on their own side of the divider
+        let mut name = |s: &str, left: bool| {
+            let tw = s.chars().count() as f32 * 6.6;
+            let room = if left { x } else { w - x };
+            let a = ((room - tw - 34.0) / 30.0).clamp(0.0, 1.0);
+            if a <= 0.0 {
+                return;
+            }
+            let bx = if left { x - tw - 32.0 } else { x + 14.0 };
+            let p = Path::rounded_rectangle(Point::new(bx, 12.0), Size::new(tw + 18.0, 24.0), 7.0.into());
+            f.fill(&p, if left { Color::from_rgba8(12, 11, 18, 0.72 * a) } else { ca(ACC, 0.92 * a) });
+            f.fill_text(canvas::Text {
+                content: s.to_string(),
+                position: Point::new(bx + 9.0, 24.0),
+                color: fade(if left { Color::WHITE } else { col(INK_DARK) }, a),
+                size: 11.0.into(),
+                font: MONO_B,
+                align_y: iced::alignment::Vertical::Center,
+                ..Default::default()
+            });
+        };
+        name(t!("usual CS2"), true);
+        name(t!("pixel world"), false);
+        let edge = Path::rounded_rectangle(Point::new(0.5, 0.5), Size::new(w - 1.0, h - 1.0), RADIUS.into());
+        f.stroke(&edge, Stroke::default().with_width(1.0 + self.on).with_color(mix(white(0.14), ca(ACC, 0.9), self.on)));
+        vec![f.into_geometry()]
+    }
+}
+
+/// Little equalizer on the sound button: moves while the sound is on
+struct Bars {
+    t: f32,
+}
+
+impl canvas::Program<Msg> for Bars {
+    type State = ();
+    fn draw(&self, _: &(), r: &Renderer, _: &Theme, b: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
+        let mut f = Frame::new(r, b.size());
+        for i in 0..4 {
+            let k = if self.t < 0.0 { [0.35, 0.7, 0.5, 0.3][i] } else { 0.55 + 0.45 * (self.t * (7.0 + i as f32 * 1.7) + i as f32 * 1.3).sin() };
+            let h = (b.height * k).max(2.0);
+            f.fill_rectangle(Point::new(i as f32 * 4.0, b.height - h), Size::new(2.0, h), if self.t < 0.0 { fade(Color::WHITE, 0.8) } else { col(INK_DARK) });
+        }
+        vec![f.into_geometry()]
+    }
+}
+
+/// Note in place of the HUD choice while the pixel one is on
+pub(crate) fn hud_note<'a>() -> Element<'a, Msg> {
+    container(text(t!("The HUD now comes from the Pixel world. To pick another one, turn off \"Hearts and HUD\" there.")).size(12.5).color(col(TEXT)))
+        .padding([10, 14])
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(ca(ACC, 0.08))),
+            border: Border { color: ca(ACC, 0.35), width: 1.0, radius: 10.0.into() },
+            ..Default::default()
+        })
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_files_load() {
+        let s = load().expect("res/pixel/preview");
+        for sc in s.iter() {
+            // picture and sound of a scene are of the same length
+            for snd in [&sc.plain, &sc.pixel] {
+                assert!((snd.len() as f32 / 2.0 / RATE as f32 - sc.secs()).abs() < 0.12, "{} {}", snd.len(), sc.secs());
+            }
+            assert!(decode(&sc.data[sc.frames[0].clone()]).is_some());
+        }
+    }
+
+    #[test]
+    fn sound_is_mixed_from_the_middle() {
+        let game = vec![1000i16; RATE as usize * 2];
+        let m = mix_sound(&game, 0.5, &[10_000, 0], 0.0);
+        assert_eq!(m.len(), RATE as usize);
+        assert_eq!((m[0], m[1]), (1400, 700));
+        assert!(mix_sound(&game, 9.0, &[], 0.0).is_empty());
+        assert_eq!(wav_samples(&to_wav(&m)), m);
+    }
+
+    /// A real mouse over the laid out card: every control sends its own message and nothing under it does
+    #[test]
+    fn card_reacts_to_the_mouse() {
+        use iced::advanced::renderer::Headless;
+        use iced_runtime::user_interface::{Cache, UserInterface};
+        let mut app = App::new().0;
+        (app.clip.fx.pixel, app.clip.fx.pixel_weapons, app.clip.fx.pixel_hud, app.clip.fx.pixel_sounds) = (true, true, true, true);
+        let s = load().expect("res/pixel/preview");
+        let (a, b) = decode(&s[0].data[s[0].frames[0].clone()]).unwrap();
+        app.px.shot = Some((0, 0, a, b));
+        app.px.scenes = Some(s);
+        let mut r = iced::futures::executor::block_on(<Renderer as Headless>::new(crate::UI, 14.0.into(), Some("tiny-skia"))).unwrap();
+        let mut ui = UserInterface::build(app.pixel_card(), Size::new(1110.0, 900.0), Cache::new(), &mut r);
+        let mut click = |x: f32, y: f32| {
+            let at = Point::new(x, y);
+            let left = mouse::Button::Left;
+            let mut out = Vec::new();
+            for e in [mouse::Event::CursorMoved { position: at }, mouse::Event::ButtonPressed(left), mouse::Event::ButtonReleased(left)] {
+                ui.update(&[iced::Event::Mouse(e)], mouse::Cursor::Available(at), &mut r, &mut iced::advanced::clipboard::Null, &mut out);
+            }
+            out.iter().filter_map(|m| if let Msg::Px(m) = m { Some(format!("{m:?}")) } else { None }).collect::<Vec<_>>()
+        };
+        let picture = click(337.0, 120.0);
+        assert!(picture[0].starts_with("Move(0.5") && picture[1..] == ["On(false)"], "{picture:?}");
+        for (x, y, want) in [
+            (139.0, 349.0, "Scene(1)"),
+            (591.0, 353.0, "Sound"),
+            (1071.0, 139.0, "On(false)"),
+            (1071.0, 213.0, "Part(0, false)"),
+            (1071.0, 268.0, "Part(1, false)"),
+            (1071.0, 323.0, "Part(2, false)"),
+            (883.0, 375.0, "Track(0)"),
+            (1056.0, 375.0, "Track(2)"),
+        ] {
+            let got: Vec<_> = click(x, y).into_iter().filter(|m| !m.starts_with("Move") && m != "Leave").collect();
+            assert_eq!(got, [want], "at {x},{y}");
+        }
+    }
+}

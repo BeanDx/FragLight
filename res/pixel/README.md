@@ -1,0 +1,19 @@
+# Pixel world
+
+Files of the "Pixel world" recording mode (core/src/rec/pixel.rs): pixel-art weapons, a retro HUD and sounds.
+The look is inspired by Terraria. All pictures and sounds here are made from scratch, no files are taken from that game;
+one line of HUD text ("A horrible chill goes down your spine...") is a nod to it.
+
+- `pixelhook.dll`: swaps files inside CS2 while a demo is being recorded, source in `pixelhook/`.
+  Works only in a game started with `-insecure`; nothing in the CS2 folder is overwritten
+- `models/`: weapons. The pixel mesh is our own; the skeleton, attachments and animation links are the ones
+  the game's own weapon models have, otherwise the hands couldn't hold them.
+  That part is based on Valve's data and belongs to Valve
+- `materials/`: textures of the models, copied to `game/csgo/materials/clipforge`
+- `hud/`: pictures and the script of the HUD
+- `sounds/`: the sounds and two music tracks as wav. Synthesized, no samples
+- `game/`: the same sounds in the game's format (`resourcecompiler` from CS2 Workshop Tools) and the volume rules:
+  your own shots loud, other players' quiet (two sound event files of CS2 with changed volumes, based on Valve's originals). Replaced a wav? Compile it again, the game reads only this folder;
+  music is read straight from `sounds/`
+- `set.json`: which game file is replaced by which of ours
+- `preview/`: the preview on the Effects step: one moment recorded with the mode and without

@@ -174,6 +174,9 @@ pub struct Job {
     // "game": the real CS2 player HUD (mirv_pov from our HLAE hook, pov.rs)
     #[serde(default)]
     hud: String,
+    // Pixel world: which parts of it are on (pixel.rs)
+    #[serde(default)]
+    pixel: crate::rec::pixel::Parts,
     // Pressed keys and speed over the video, same hud_N frames, works with any HUD mode
     #[serde(default)]
     keys: bool,
@@ -278,9 +281,12 @@ fn media_size(ff: &Path, path: &Path) -> Option<(u32, u32)> {
     })
 }
 
+// Ceiling of Pixel world sound: leaves AAC room for its overshoot
+const PIXEL_CEIL: f32 = 0.8;
+
 // Reel from clips with a short "slide sideways" transition (xfade smoothleft, hblur with the edit pack) and crossfaded audio.
 // The video is re-encoded (the transition makes new frames), so the encoder is the same as for clips.
-fn reel_with_transitions(ff: &Path, parts: &[PathBuf], dst: &Path, enc: Option<&str>, crf: u32, whip: bool, on_progress: &dyn Fn(f64)) -> bool {
+fn reel_with_transitions(ff: &Path, parts: &[PathBuf], dst: &Path, enc: Option<&str>, crf: u32, whip: bool, limit: bool, on_progress: &dyn Fn(f64)) -> bool {
     // edit pack: a blurred swipe instead of the plain slide
     let kind = if whip { "hblur" } else { "smoothleft" };
     let Some(durs) = parts.iter().map(|p| media_duration(ff, p)).collect::<Option<Vec<f64>>>() else { return false };
@@ -294,6 +300,11 @@ fn reel_with_transitions(ff: &Path, parts: &[PathBuf], dst: &Path, enc: Option<&
         g += &format!("{a}[{i}:a]acrossfade=d={REEL_XFADE}[xa{i}];");
         v = format!("[xv{i}]");
         a = format!("[xa{i}]");
+    }
+    // Pixel world sounds are loud and sharp: encoded a second time they jump over the ceiling and crackle
+    if limit {
+        g += &format!("{a}alimiter=limit={PIXEL_CEIL}:level=disabled[al];");
+        a = "[al]".into();
     }
     g.pop();
     let total = (durs.iter().sum::<f64>() - REEL_XFADE * (parts.len() - 1) as f64).max(1.0);
@@ -428,8 +439,36 @@ pub struct MusicJob {
     beat_fx: Option<String>,
     #[serde(default = "one")]
     beat_amount: f32,
+    // the track plays through the whole video, over the cuts, and starts over when it ends (flow_music)
+    #[serde(default)]
+    flow: bool,
 }
 fn one() -> f32 { 1.0 }
+
+// One track under the whole video: every clip picks it up where the previous one left off, with fades only
+// at the ends of a file. Clips land in one file when they are merged into a reel or are pieces of one moment.
+fn flow_music(j: &mut Job) {
+    if !j.music.as_ref().is_some_and(|m| m.flow) { return; }
+    let from = j.music.as_ref().map_or(0.0, |m| m.offset);
+    let n = j.clips.len();
+    let joined = |i: usize| i > 0 && i < n && (j.merge || (j.clips[i].group.is_some() && j.clips[i].group == j.clips[i - 1].group));
+    let mut at = from;
+    let plan: Vec<(f64, bool, bool)> = (0..n).map(|i| {
+        if !joined(i) {
+            at = from;
+        } else if j.clips[i].group.is_none() || j.clips[i].group != j.clips[i - 1].group {
+            at = (at - REEL_XFADE).max(0.0);
+        }
+        let start = at;
+        at += out_duration(j, &j.clips[i]);
+        (start, !joined(i), !joined(i + 1))
+    }).collect();
+    for (cl, (start, first, last)) in j.clips.iter_mut().zip(plan) {
+        cl.music_start = Some(start);
+        cl.music_fade_in = Some(first);
+        cl.music_fade_out = Some(last);
+    }
+}
 
 // A camera punch on every beat: the frame zooms in sharply and lets go over ~0.13 s, in shake mode
 // it also shifts within that zoom. E(t) is a sum of decays.
@@ -1145,6 +1184,7 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
         // whose voice chat is audible; the same command pair brings voices back after a victim POV replay
     let voice = format!("tv_listen_voice_indices_h {}\ntv_listen_voice_indices {}\n", j.voice_indices_high, j.voice_indices);
     c += &voice;
+    if j.pixel.hud { c += crate::rec::pixel::HUD_CMDS; }
 
     let head = std::mem::take(&mut c);
     // Then clipforge_run.cfg, which runs on F10 inside the loaded demo.
@@ -1185,6 +1225,12 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
             None => voice.clone(),
         };
         if cl.voice.is_some() { sky_on += &voice; }
+        if j.pixel.hud && !cl.clean {
+            sky_on += crate::rec::pixel::HUD_CMDS;
+            // demoui steps through three states and may come before the game has set the first one,
+            // so the pixel HUD itself keeps the demo panel away while this is 0
+            if j.hide_demo_ui { sky_on += "demo_ui_mode 0\n"; }
+        }
             // at every clip start: cheat cvars get reset after playdemo of the next demo
         if j.potato { sky_on += POTATO_CMDS; }
         files.push((
@@ -1213,7 +1259,10 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
             }
         }
         // the last clip is recorded: bring the demo panel back while the game stays open for the assembly
-        if i + 1 == n && j.hide_demo_ui { end += "demoui\n"; }
+        if i + 1 == n && j.hide_demo_ui {
+            if j.pixel.hud { end += "demo_ui_mode 2\n"; }
+            end += "demoui\n";
+        }
         files.push((format!("cf_{}_e", i), end));
         c += &format!("mirv_cmd addAtTick {} \"exec cf_{}_s\"\n", cl.start, i);
         // after the clip and replays comes the spawn reaction (if any), then the recording ends
@@ -1426,6 +1475,13 @@ fn kill_cs2() -> bool {
     false
 }
 
+// What the recording changed on the player's side: video settings, screen mode, HUD settings
+fn restore_settings() {
+    crate::rec::reshade::restore_video();
+    crate::rec::display::restore();
+    crate::rec::pixel::restore_convars();
+}
+
 // Stop request from the "Stop" button; the render loop checks it every second
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
@@ -1628,6 +1684,12 @@ fn finish_take(j: &Job, ff: &Path, d: &Path, clip: &Clip, dst: &Path, hud_dir: O
             }
         }
     }
+    // Pixel world sounds are quiet in the game's mix
+    let game_vol = |v: f32| if j.pixel.sounds { v * 10f32.powf(crate::rec::pixel::GAME_GAIN / 20.0) } else { v };
+    if mus_idx.is_none() && has_audio && j.pixel.sounds {
+        filter += &format!(";[a]aresample=48000,volume={:.2},alimiter=limit={PIXEL_CEIL}:level=disabled[am]", game_vol(1.0));
+        aout = Some("[am]");
+    }
     if let (Some(i), Some(m)) = (mus_idx, music) {
         let dur = out_duration(j, clip);
         let fade_at = (dur - 1.2).max(0.0);
@@ -1636,7 +1698,7 @@ fn finish_take(j: &Job, ff: &Path, d: &Path, clip: &Clip, dst: &Path, hud_dir: O
         filter += &format!(";[{i}:a]aresample=48000,volume={:.2}{fade_in}{fade_out}[mus]", m.music_vol);
         if has_audio {
         // limiter: track and game audio add up, without it loud parts distort (peaks hit 0 dB)
-            filter += &format!(";[a]aresample=48000,volume={:.2}[ga];[ga][mus]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.9:level=disabled[am]", m.game_vol);
+            filter += &format!(";[a]aresample=48000,volume={:.2}[ga];[ga][mus]amix=inputs=2:duration=first:normalize=0,alimiter=limit={}:level=disabled[am]", game_vol(m.game_vol), if j.pixel.sounds { PIXEL_CEIL } else { 0.9 });
             aout = Some("[am]");
         } else {
             aout = Some("[mus]");
@@ -1670,7 +1732,11 @@ fn finish_take(j: &Job, ff: &Path, d: &Path, clip: &Clip, dst: &Path, hud_dir: O
         if let Some(l) = &lyr { cmd.args(["-f", "concat", "-safe", "0", "-i"]).arg(l); }
         if let Some(l) = &lyr_mul { cmd.args(["-f", "concat", "-safe", "0", "-i"]).arg(l); }
         if let Some(m) = music {
-            let offset = clip.music_start.unwrap_or(m.offset).max(0.0);
+            let mut offset = clip.music_start.unwrap_or(m.offset).max(0.0);
+            if m.flow {
+                cmd.args(["-stream_loop", "-1"]);
+                if let Some(len) = media_duration(ff, Path::new(&m.path)).filter(|l| *l > 1.0) { offset %= len; }
+            }
             cmd.args(["-ss", &format!("{offset:.3}"), "-i"]).arg(&m.path);
         }
         cmd.arg("-filter_complex").arg(&filter).args(["-map", vout]);
@@ -1709,6 +1775,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
         return Err(t!("CS2 is already running, close it and start the render again").into());
     }
     CANCEL.store(false, Ordering::SeqCst);
+    flow_music(&mut job);
 
     let cs2 = PathBuf::from(&job.cs2);
     let cfg_dir = cs2
@@ -1806,6 +1873,8 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
     if !dll.exists() { return Err(t!("AfxHookSource2.dll not found next to HLAE: {dir}", dir = hlae_dir.display())); }
     // "As in game": the same hook but built with mirv_pov, from the HLAE copy next to it (pov.rs)
     if job.hud == "game" && !reuse { dll = crate::rec::pov::prepare(&hlae_dir)?; }
+    // Pixel world goes in before the HLAE hook: it has to be there when the game opens its files
+    let pixel_dll = if job.pixel.any() && !reuse { Some(crate::rec::pixel::prepare(&job.cs2, job.pixel)?) } else { None };
     // Cinematic RTX: ReShade loads as a second DLL after the HLAE hook, only for this game launch
     let reshade_dll = if job.reshade && !reuse { Some(crate::rec::reshade::prepare(job.ultra)?) } else { None };
     if job.ultra && !reuse {
@@ -1820,7 +1889,9 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
         // a rebuild doesn't need the game: the take folders are already in the temp folder
         let mut child = if reuse { None } else {
             let mut cmd = Command::new(&job.hlae);
-            cmd.args(["-customLoader", "-noGui", "-autoStart"]).arg("-hookDllPath").arg(&dll);
+            cmd.args(["-customLoader", "-noGui", "-autoStart"]);
+            if let Some(px) = &pixel_dll { cmd.arg("-hookDllPath").arg(px); }
+            cmd.arg("-hookDllPath").arg(&dll);
             if let Some(rs) = &reshade_dll {
                 cmd.arg("-hookDllPath").arg(rs).env("RESHADE_BASE_PATH_OVERRIDE", crate::rec::reshade::own_dir());
             }
@@ -1830,7 +1901,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
             match cmd.arg("-programPath").arg(&job.cs2).arg("-cmdLine").arg(&cmdline).spawn() {
                 Ok(c) => Some(c),
                 Err(_) => {
-                    crate::rec::reshade::restore_video(); crate::rec::display::restore();
+                    restore_settings();
                     let _ = super::host::emit(&app, "render-error", t!("couldn't start HLAE"));
                     return;
                 }
@@ -1911,7 +1982,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                 // the render launched the game, so close it along with the render (no game when rebuilding)
                 if let Some(c) = child.as_mut() { let _ = c.kill(); }
                 ov_stop.store(true, Ordering::SeqCst);
-                if !reuse { kill_cs2(); crate::rec::reshade::restore_video(); crate::rec::display::restore(); }
+                if !reuse { kill_cs2(); restore_settings(); }
                 let _ = super::host::emit(&app, "render-error", t!("render stopped"));
                 return;
             }
@@ -1935,7 +2006,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                     Some(_) if no_video.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(10)) => {
                         if let Some(c) = child.as_mut() { let _ = c.kill(); }
                         ov_stop.store(true, Ordering::SeqCst);
-                        kill_cs2(); crate::rec::reshade::restore_video(); crate::rec::display::restore();
+                        kill_cs2(); restore_settings();
                         let msg = no_video_msg(&job, crate::rec::crash::encoder_error(&work));
                         crate::rec::crash::remove_fflogs(&work);
                         crate::rec::toast::note(&app, crate::rec::toast::ToastNote {
@@ -2031,7 +2102,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
         // are complete (stopped growing) and processed.
         ov_stop.store(true, Ordering::SeqCst);
         // the game is closed, so video settings changed by the Cinematic recording (MSAA) get restored
-        if !reuse { kill_cs2(); crate::rec::reshade::restore_video(); crate::rec::display::restore(); }
+        if !reuse { kill_cs2(); restore_settings(); }
         // the recording encoder error (if any), before the temp folder gets cleaned up
         let no_video_err = had_no_video.then(|| no_video_msg(&job, crate::rec::crash::encoder_error(&work)));
         crate::rec::crash::remove_fflogs(&work);
@@ -2127,8 +2198,8 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
             let reel = out.join(format!("{prefix} reel {} clips.mp4", parts.len()));
             // with a transition; if that fails (say, the GPU refused to encode) a plain merge
             let reel_progress = |f: f64| { let _ = super::host::emit(&app, "render-progress", (((1.0 - fin) + fin * f) * 100.0) as f32); };
-            let made_reel = reel_with_transitions(&ff, &parts, &reel, job.gpu_encoder.as_deref(), job.crf, job.edit_fx, &reel_progress)
-                || reel_with_transitions(&ff, &parts, &reel, None, job.crf, job.edit_fx, &reel_progress)
+            let made_reel = reel_with_transitions(&ff, &parts, &reel, job.gpu_encoder.as_deref(), job.crf, job.edit_fx, job.pixel.sounds, &reel_progress)
+                || reel_with_transitions(&ff, &parts, &reel, None, job.crf, job.edit_fx, job.pixel.sounds, &reel_progress)
                 || concat_clips(&ff, &parts, &reel, &cache.join("reel.ffconcat"));
             if made_reel {
                 if !job.keep_parts {
@@ -2190,6 +2261,25 @@ mod replay_voice_tests {
 
     fn file<'a>(files: &'a [(String, String)], name: &str) -> &'a str {
         &files.iter().find(|(n, _)| n == name).unwrap().1
+    }
+
+    #[test]
+    fn one_track_flows_through_the_reel() {
+        let mut j = job(false);
+        j.clips.iter_mut().for_each(|c| c.cine = None);
+        j.music = serde_json::from_value(serde_json::json!({ "path": "m", "offset": 0.0, "musicVol": 0.1, "gameVol": 1.0, "flow": true })).unwrap();
+        let got = |j: &Job| j.clips.iter().map(|c| (c.music_start.unwrap(), c.music_fade_in.unwrap(), c.music_fade_out.unwrap())).collect::<Vec<_>>();
+        let len = out_duration(&j, &j.clips[0]);
+        flow_music(&mut j);
+        assert_eq!(got(&j), vec![(0.0, true, false), (len - REEL_XFADE, false, true)]);
+        // separate files: each one gets the track from the start
+        j.merge = false;
+        flow_music(&mut j);
+        assert_eq!(got(&j), vec![(0.0, true, true), (0.0, true, true)]);
+        // pieces of one moment are joined without a transition
+        j.clips.iter_mut().for_each(|c| c.group = Some(1));
+        flow_music(&mut j);
+        assert_eq!(got(&j), vec![(0.0, true, false), (len, false, true)]);
     }
 
     #[test]

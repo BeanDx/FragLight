@@ -20,7 +20,7 @@ bytemuck = { version = "1", features = ["derive"] }
 gltf = "1"
 # demo voice chat in the 3D preview
 cpal = "0.15"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # player card image to clipboard (for pasting into Discord)
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 
@@ -37,3 +37,5 @@ strip = true
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Media_Audio"] }
 
+[dev-dependencies]
+iced_runtime = "0.14"

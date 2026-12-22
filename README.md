@@ -70,7 +70,7 @@ The match dossier shows what the scoreboard doesn't: ADR, accuracy, counter-stra
 
 ### 🧊 3D preview and the whole match in 3D
 
-The **3D** button on a moment plays it inside the app before you start CS2. Map geometry, weapons, agents and killfeed icons are exported from your own CS2 install (FragLight doesn't ship any Valve files).
+The **3D** button on a moment plays it inside the app before you start CS2. Map geometry, weapons, agents and killfeed icons are exported from your own CS2 install, FragLight doesn't ship them.
 
 - **Real CS2 agents**: T and CT models that run, crouch and crouch-walk, with the weapon in their hands and a team ring under their feet.
 - **Player POV** with real angles and the weapon they're holding, or a **free camera** to fly around.
@@ -91,6 +91,7 @@ Seven steps from moments to the finished video: **Moments → Video → Effects 
 
 - Slow-mo around kills, kill flash in pink, white or gold, headshot zoom, damage numbers, x-ray outlines
 - The game HUD as in the demo, killfeed only, **as in game** (the real CS2 HUD from the player's eyes via an HLAE hook) or the FragLight HUD built from the demo
+- **Pixel world**: the clip turns into an old pixel-art game with sprite weapons, hearts for health, its own sounds and music. Inspired by [Terraria](https://store.steampowered.com/app/105600/Terraria/), the art and the sounds are my own
 - WASD, mouse and speed on screen, so counter-strafing shows
 - Graphics as in game, **Cinematic** (ReShade: shadows, bounce light, reflections, film color), **Max quality** (records at 2× and scales down) or **Potato** for meme clips
 - Victim POV replay after the clip, the next spawn with the team's reaction on voice
