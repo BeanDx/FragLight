@@ -24,7 +24,7 @@ pub fn unpack() -> Option<PathBuf> {
     // the Effects step and a render may ask at the same moment
     static WORK: Mutex<()> = Mutex::new(());
     let _one = WORK.lock().unwrap();
-    let out = crate::util::data_dir().join("pixel").join("terraria");
+    let out = super::pixel::own_dir().join("terraria");
     // slower ways to look come last and only if the ones before them gave nothing
     let ways: [fn() -> Vec<PathBuf>; 4] = [chosen, || crate::steam::find_file(STEAM_REL).into_iter().collect(), installed, by_name];
     let found = ways.iter().flat_map(|w| w()).filter_map(|d| content_of(&d)).any(|content| match convert_new(&content, &out) {
@@ -42,7 +42,7 @@ pub fn unpack() -> Option<PathBuf> {
 // ---- where the game is ----
 
 fn chosen_file() -> PathBuf {
-    crate::util::data_dir().join("pixel").join("terraria_folder.txt")
+    super::pixel::own_dir().join("terraria_folder.txt")
 }
 
 /// The folder the player has shown

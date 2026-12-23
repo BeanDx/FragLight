@@ -39,6 +39,11 @@ pub struct Lobby {
     pub avatars: HashMap<String, image::Handle>,
 }
 
+/// CS2 has been updated and its new offsets aren't out yet
+fn is_outdated(err: &str) -> bool {
+    err == clipforge_core::i18n::tr(lobby::OUTDATED)
+}
+
 impl Lobby {
     pub fn new() -> Lobby {
         Lobby {
@@ -362,7 +367,8 @@ impl App {
     fn lobby_read(&mut self, last: bool) -> Task<Msg> {
         self.lobby.busy = true;
         let key = self.lobby.key.clone();
-        Task::perform(blocking(|| lobby::players(true)), move |r| Msg::Lobby(LMsg::Read(key.clone(), r, last)))
+        let cs2 = self.cs2_path().unwrap_or_default();
+        Task::perform(blocking(move || lobby::players(true, &cs2)), move |r| Msg::Lobby(LMsg::Read(key.clone(), r, last)))
     }
 
     fn lobby_profile(&mut self, id: String) -> Task<Msg> {
@@ -394,6 +400,8 @@ impl App {
                 lb.busy = false;
                 match res {
                     Err(e) => {
+                        // waiting for new offsets takes days, asking again during this match is pointless
+                        let last = last || is_outdated(&e);
                         lb.err = e;
                         if last {
                             lb.done = true;
@@ -485,7 +493,7 @@ impl App {
         let map = crate::home::map_name(&l.map);
 
         let status = if !lb.err.is_empty() {
-            text(lb.err.clone()).font(MONO).size(11.5).color(col(RED))
+            text(lb.err.clone()).font(MONO).size(11.5).color(col(if is_outdated(&lb.err) { DIM } else { RED }))
         } else if lb.done {
             text(t!("found {n} of {full} · memory is no longer read", n = lb.players.len(), full = FULL)).font(MONO).size(11.5).color(col(DIM))
         } else {
@@ -519,7 +527,10 @@ impl App {
             }
             c.width(Length::Fill).into()
         };
-        body = body.push(row![team_col(t!("your team"), &my_team, &mine), team_col(t!("opponents"), enemy_side, &enemy)].spacing(18));
+        // nobody will show up until the new offsets are out, so no empty teams either
+        if !(lb.players.is_empty() && is_outdated(&lb.err)) {
+            body = body.push(row![team_col(t!("your team"), &my_team, &mine), team_col(t!("opponents"), enemy_side, &enemy)].spacing(18));
+        }
         Some(container(body).padding(Padding { top: 18.0, bottom: 18.0, left: 20.0, right: 20.0 }).width(Length::Fill).style(|_| card_style(1.0, 0.0)).into())
     }
 

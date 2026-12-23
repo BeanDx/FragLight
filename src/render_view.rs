@@ -268,7 +268,8 @@ impl App {
                 if *total > 0.0 { t!("downloading {what}: {got} / {total} MB", what, got = format!("{got:.1}"), total = format!("{total:.1}")) } else { t!("downloading {what}: {got} MB", what, got = format!("{got:.1}")) }
             } else {
                 match &r.overlay {
-                    Some(o) if o.phase == "wait" => t!("The game is starting. Once the demo loads, press {key} in game to start recording", key = o.key),
+                    Some(o) if o.phase == "load" => t!("The game is starting, the demo is loading. {key} will work once it plays", key = o.key),
+                    Some(o) if o.phase == "wait" => t!("The demo is loaded: press {key} in game to start recording", key = o.key),
                     Some(o) if o.phase == "rec" => t!("Recording: clip {i} of {n} · {p}%", i = o.clip, n = o.total, p = format!("{:.0}", o.pct)),
                     Some(_) => t!("Recording done, assembling the video...").into(),
                     None => t!("Assembling the video...").into(),

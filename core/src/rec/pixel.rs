@@ -446,8 +446,10 @@ fn fonts(csgo: &Path, dir: &Path) -> Result<(), String> {
     fs::write(dir.join("fonts.conf"), list).map_err(|e| e.to_string())
 }
 
-fn own_dir() -> PathBuf {
-    crate::util::data_dir().join("pixel")
+/// Where everything made for a recording goes. Not "pixel": the app is installed right into the data folder,
+/// so that one holds its own files (res_dir) and is replaced by every update
+pub(super) fn own_dir() -> PathBuf {
+    crate::util::data_dir().join("pixel-world")
 }
 
 /// Gets everything ready for a launch and returns the hook's path (for -hookDllPath)
@@ -604,6 +606,47 @@ mod tests {
         assert_eq!(fs::read_to_string(d.join("cs2_user_convars_0_slot0.vcfg")).unwrap(), "mine");
         assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn own_files_stay_out_of_the_installed_ones() {
+        // folders the installer puts next to the exe, which is the data folder
+        for installed in ["parser", "sky", "pixel", "pov", "ue"] {
+            assert!(!own_dir().starts_with(crate::util::data_dir().join(installed)), "{installed}");
+        }
+    }
+
+    // The app as it's installed: its files are inside the data folder. Needs CS2, not running:
+    // CS2_EXE=<cs2.exe> CLIPFORGE_DATA=<empty folder> cargo test -p clipforge-core installed_layout -- --ignored
+    #[test]
+    #[ignore]
+    fn prepares_in_the_installed_layout() {
+        let data = PathBuf::from(std::env::var_os("CLIPFORGE_DATA").unwrap());
+        fn list(d: &Path) -> Vec<(PathBuf, u64)> {
+            let mut v: Vec<_> = fs::read_dir(d).unwrap().flatten().flat_map(|e| if e.path().is_dir() { list(&e.path()) } else { vec![(e.path(), e.metadata().unwrap().len())] }).collect();
+            v.sort();
+            v
+        }
+        fn copy(a: &Path, b: &Path) {
+            fs::create_dir_all(b).unwrap();
+            for e in fs::read_dir(a).unwrap().flatten() {
+                let to = b.join(e.file_name());
+                if e.path().is_dir() { copy(&e.path(), &to) } else { fs::copy(e.path(), to).map(|_| ()).unwrap() }
+            }
+        }
+        copy(&res_dir(), &data.join("pixel"));
+        set_pixel_dir(data.join("pixel"));
+        let before = list(&data.join("pixel"));
+        for _ in 0..2 {
+            let hook = prepare(&std::env::var("CS2_EXE").unwrap(), Parts { weapons: true, hud: true, sounds: true });
+            restore_convars();
+            let hook = hook.unwrap();
+            assert!(hook.exists());
+            let cfg = fs::read_to_string(hook.with_file_name("pixel.cfg")).unwrap();
+            println!("{} lines in {}", cfg.lines().count(), hook.display());
+            assert!(cfg.lines().count() > 500);
+        }
+        assert_eq!(before, list(&data.join("pixel")));
     }
 
     // needs CS2: CS2_EXE=<cs2.exe> CLIPFORGE_DATA=<empty folder> cargo test -p clipforge-core pixel -- --ignored

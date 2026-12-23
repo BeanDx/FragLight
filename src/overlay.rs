@@ -245,6 +245,7 @@ impl Ov {
         let (accent, body): (iced::Color, Element<OMsg>) = match st.phase.as_str() {
             "done" => (col(TEAL), self.done()),
             "rec" => (col(RED), self.rec(st)),
+            "load" => (col(ACC), self.load(st)),
             _ => (col(ACC), self.wait(st)),
         };
         let strip = container(Space::new()).width(4).height(Length::Fill).style(move |_: &Theme| container::Style {
@@ -287,11 +288,18 @@ impl Ov {
 
     fn wait(&self, st: &St) -> Element<'_, OMsg> {
         let head = row![
-            text(t!("Wait for the demo to load and press ")).font(UI_B).size(19).color(col(TEXT)),
+            text(t!("The demo is loaded, press ")).font(UI_B).size(19).color(col(TEXT)),
             text(st.key.clone()).font(MONO_B).size(19).color(col(ACC)),
         ];
         let sub = text(t!("recording will start · clips: {n} · this hint won't be in the video", n = st.total)).font(MONO).size(12.5).color(col(DIM));
         row![Self::keycap(st.key.clone(), self.born.elapsed().as_secs_f32()), column![head, sub].spacing(6)].spacing(20).align_y(iced::Alignment::Center).into()
+    }
+
+    /// The demo is still loading: the key does nothing yet, so the keycap stands still
+    fn load(&self, st: &St) -> Element<'_, OMsg> {
+        let head = text(t!("The demo is loading in CS2...")).font(UI_B).size(19).color(col(TEXT));
+        let sub = text(t!("{key} will work once the demo plays · clips: {n}", key = st.key, n = st.total)).font(MONO).size(12.5).color(col(DIM));
+        row![Self::keycap(st.key.clone(), 0.0), column![head, sub].spacing(6)].spacing(20).align_y(iced::Alignment::Center).into()
     }
 
     fn rec(&self, st: &St) -> Element<'_, OMsg> {

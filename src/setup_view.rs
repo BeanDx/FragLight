@@ -804,15 +804,17 @@ impl App {
             }
             Test::Run | Test::Reading => {
                 let r = &self.rend;
-                let wait_key = r.overlay.as_ref().is_some_and(|o| o.phase == "wait");
+                let phase = r.overlay.as_ref().map(|o| o.phase);
                 let title = if s.test == Test::Reading {
                     t!("Reading the demo...").to_string()
                 } else if !r.stage.is_empty() {
                     r.stage.clone()
                 } else if let Some((what, got, total)) = &r.download {
                     t!("downloading {what}: {got} / {total} MB", what, got = format!("{got:.1}"), total = format!("{total:.1}"))
-                } else if wait_key {
+                } else if phase == Some("load") {
                     t!("The demo is loading in CS2").into()
+                } else if phase == Some("wait") {
+                    t!("The demo is loaded: press {key} in the game", key).into()
                 } else if r.progress > 0.0 {
                     t!("Recording and assembling the clip...").into()
                 } else {

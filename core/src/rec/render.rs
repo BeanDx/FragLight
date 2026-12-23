@@ -1179,7 +1179,11 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
     // keep recording when the game isn't focused (you can go to the browser): unfocused CS2 by default
     // sleeps between frames and mutes audio, so recording would crawl and audio.wav would be silent
     c += "engine_no_focus_sleep 0\nsnd_mute_losefocus 0\n";
-    c += &format!("bind {} \"exec clipforge_run\"\n", j.start_key);
+    // The start key is armed only once the demo really plays: pressed during loading, clipforge_run would
+    // put the schedule in before the demo and its seek would go nowhere. mirv_cmd fires at demo ticks,
+    // so tick ARM_TICK means the demo is loaded and running. Until then the key only prints a hint.
+    c += &format!("bind {} \"exec {ARM_WAIT}\"\n", j.start_key);
+    c += &format!("mirv_cmd clear\nmirv_cmd addAtTick {ARM_TICK} \"exec {ARM}\"\n");
 
         // whose voice chat is audible; the same command pair brings voices back after a victim POV replay
     let voice = format!("tv_listen_voice_indices_h {}\ntv_listen_voice_indices {}\n", j.voice_indices_high, j.voice_indices);
@@ -1188,6 +1192,10 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
 
     let head = std::mem::take(&mut c);
     // Then clipforge_run.cfg, which runs on F10 inside the loaded demo.
+    // First it takes the key away: a second press would add every clip's schedule again and seek back,
+    // and the clips would record twice over each other. mirv_cmd clear drops the arm event, so seeking
+    // back past ARM_TICK doesn't give the key back either.
+    c += &format!("bind {} \"exec {ARM_BUSY}\"\nmirv_cmd clear\n", j.start_key);
     // Settings needed after every demo load (the game opens the job's next demos by itself,
     // see cf_<i>_load below)
     let mut per_demo = format!("spec_show_xray {}\n", j.xray as u8);
@@ -1208,7 +1216,11 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
     let demo_of = |i: usize| j.clips[i].demo.as_deref().unwrap_or(&j.demo);
         // index right after the last clip of the same demo
     let group_end = |i: usize| (i..n).find(|&k| k + 1 >= n || demo_of(k + 1) != demo_of(i)).map_or(n, |k| k + 1);
-    let mut files: Vec<(String, String)> = Vec::new();
+    let mut files: Vec<(String, String)> = vec![
+        (ARM_WAIT.into(), "echo \"FragLight: the demo is still loading, press the key once it plays\"\n".into()),
+        (ARM.into(), format!("bind {} \"exec clipforge_run\"\n", j.start_key)),
+        (ARM_BUSY.into(), "echo \"FragLight: recording has already started\"\n".into()),
+    ];
         // each clip's schedule separately: a victim POV replay clears the schedule (mirv_cmd clear) so
         // seeking back doesn't rerun the clip's commands, and then restores the remaining clips
     let mut sched: Vec<String> = Vec::new();
@@ -1419,6 +1431,19 @@ pub(crate) fn process_running(image: &str) -> bool {
 }
 
 const PROGRESS_MARK: &str = "cfp_";
+
+// Start key states (see build_cfg): before the demo plays the key only prints a hint (ARM_WAIT), at demo
+// tick ARM_TICK it gets bound to clipforge_run (ARM), and the first press rebinds it to ARM_BUSY.
+// "execing clipforge_arm" in console.log tells the hint that the key works now.
+const ARM_TICK: u32 = 96;
+const ARM_WAIT: &str = "clipforge_loading";
+const ARM: &str = "clipforge_arm";
+const ARM_BUSY: &str = "clipforge_busy";
+
+// The demo has loaded and the start key is armed
+fn start_key_armed(tail: &str) -> bool {
+    tail.contains(&format!("execing {ARM}"))
+}
 
 // Tail of the game's console.log (no need to read it all, it grows the whole session)
 fn log_tail(log: &Path) -> Option<String> {
@@ -1952,9 +1977,12 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                 // every take folder that has shown up: finished ones move to the cache right away,
                 // so counting the folders present made the clip number jump between 1 and 2
                 let mut seen: HashSet<PathBuf> = HashSet::new();
+                // sticky: the arm line can scroll out of the log tail while the game sits waiting for the key
+                let mut armed = false;
                 while !stop.load(Ordering::SeqCst) {
                     let tail = log_tail(&log).unwrap_or_default();
                     let tick = last_progress_tick(&tail);
+                    armed |= start_key_armed(&tail);
                     seen.extend(takes(&work));
                     let n = seen.len();
                     let finished = recording_finished(&tail, total);
@@ -1965,7 +1993,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                     } else {
                         let pct = if finished { 100.0 } else { recorded_fraction(&clips, tick, n) * 100.0 };
                         crate::rec::overlay::show(&app, crate::rec::overlay::OverlayState {
-                            phase: if finished { "done" } else if n > 0 || tick.is_some() { "rec" } else { "wait" },
+                            phase: if finished { "done" } else if n > 0 || tick.is_some() { "rec" } else if armed { "wait" } else { "load" },
                             key: key.clone(),
                             clip: n.clamp(1, total.max(1)),
                             total,
@@ -2261,6 +2289,23 @@ mod replay_voice_tests {
 
     fn file<'a>(files: &'a [(String, String)], name: &str) -> &'a str {
         &files.iter().find(|(n, _)| n == name).unwrap().1
+    }
+
+    #[test]
+    fn start_key_works_only_once_and_only_after_load() {
+        let mut j = job(false);
+        j.start_key = "f10".into();
+        let (head, run, files) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
+        // at launch the key only prints a hint, and is armed at a demo tick
+        assert!(head.contains("bind f10 \"exec clipforge_loading\"\n"));
+        assert!(!head.contains("exec clipforge_run"));
+        assert!(head.contains("mirv_cmd addAtTick 96 \"exec clipforge_arm\"\n"));
+        assert_eq!(file(&files, "clipforge_arm"), "bind f10 \"exec clipforge_run\"\n");
+        // the first press takes the key away before scheduling anything
+        assert!(run.starts_with("bind f10 \"exec clipforge_busy\"\nmirv_cmd clear\n"));
+        assert!(!file(&files, "clipforge_busy").contains("exec"));
+        assert!(start_key_armed("execing clipforge_arm.cfg"));
+        assert!(!start_key_armed("execing clipforge_loading.cfg"));
     }
 
     #[test]

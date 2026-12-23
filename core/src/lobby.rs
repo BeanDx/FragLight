@@ -21,7 +21,8 @@ use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_VM_READ};
 
 const DUMPER: &str = "https://raw.githubusercontent.com/a2x/cs2-dumper/main/output";
 const REFRESH_MS: u64 = 6 * 3600 * 1000; // pull a fresh dump every 6 hours
-const OUTDATED: &str = "Offsets are outdated: CS2 updated but cs2-dumper hasn't yet. Try later";
+/// CS2 has been updated and the offsets haven't: nothing is read until they are
+pub const OUTDATED: &str = "The player list will be back once the data for the new CS2 version is out";
 
 #[derive(Clone, Copy)]
 struct Offsets {
@@ -33,6 +34,12 @@ struct Offsets {
     // all controller fields we need sit in one chunk of memory, read in a single call
     block: u64, // chunk start (offset from the controller)
     block_len: usize,
+    game: u32, // CS2 version the dump was made for: 14201 is 1.42.0.1
+}
+
+/// "1.42.0.2" → 14202, the way the dump writes it
+fn version_number(patch: &str) -> Option<u32> {
+    patch.chars().filter(|c| *c != '.').collect::<String>().parse().ok()
 }
 
 // CCSPlayerController fields that the scoreboard shows anyway (rating, wins, prediction, ping).
@@ -87,9 +94,11 @@ pub fn forget_offsets() {
     let dir = cache_dir();
     let _ = fs::remove_file(dir.join("offsets.json"));
     let _ = fs::remove_file(dir.join("client_dll.json"));
+    let _ = fs::remove_file(dir.join("info.json"));
 }
 
-fn parse(offsets: &str, client: &str) -> Option<Offsets> {
+fn parse(offsets: &str, client: &str, info: &str) -> Option<Offsets> {
+    let game = serde_json::from_str::<Value>(info).ok()?["build_number"].as_u64()? as u32;
     let o: Value = serde_json::from_str(offsets).ok()?;
     let c: Value = serde_json::from_str(client).ok()?;
     let cls = &c["client.dll"]["classes"];
@@ -114,7 +123,7 @@ fn parse(offsets: &str, client: &str) -> Option<Offsets> {
     }
     let (es, el) = span(&all);
     let (extra, block, block_len) = if el <= BLOCK_MAX { (extra, es, el) } else { (None, bs, bl) };
-    Some(Offsets { entity_list: o["client.dll"]["dwEntityList"].as_u64()?, steam_id, name, team, extra, block, block_len: block_len as usize })
+    Some(Offsets { entity_list: o["client.dll"]["dwEntityList"].as_u64()?, steam_id, name, team, extra, block, block_len: block_len as usize, game })
 }
 
 fn fetch(file: &str) -> Result<String, String> {
@@ -130,28 +139,26 @@ fn offsets(force: bool) -> Result<Offsets, String> {
         if now - at < if force { 10 * 60_000 } else { REFRESH_MS } { return Ok(o); }
     }
     let dir = cache_dir();
-    let (po, pc) = (dir.join("offsets.json"), dir.join("client_dll.json"));
+    let (po, pc, pi) = (dir.join("offsets.json"), dir.join("client_dll.json"), dir.join("info.json"));
+    let cached = || parse(&fs::read_to_string(&po).ok()?, &fs::read_to_string(&pc).ok()?, &fs::read_to_string(&pi).ok()?);
     let cached_age = fs::metadata(&po).and_then(|m| m.modified()).ok()
         .and_then(|t| t.elapsed().ok()).map(|d| d.as_millis() as u64);
     if !force && cached_age.is_some_and(|a| a < REFRESH_MS) {
-        if let (Ok(a), Ok(b)) = (fs::read_to_string(&po), fs::read_to_string(&pc)) {
-            if let Some(o) = parse(&a, &b) { *OFFS.lock().unwrap() = Some((now, o)); return Ok(o); }
-        }
+        if let Some(o) = cached() { *OFFS.lock().unwrap() = Some((now, o)); return Ok(o); }
     }
-    match (fetch("offsets.json"), fetch("client_dll.json")) {
-        (Ok(a), Ok(b)) => {
-            let o = parse(&a, &b).ok_or(t!("the cs2-dumper dump is missing required fields"))?;
+    match (|| Ok((fetch("offsets.json")?, fetch("client_dll.json")?, fetch("info.json")?)))() {
+        Ok((a, b, i)) => {
+            let o = parse(&a, &b, &i).ok_or(t!("the cs2-dumper dump is missing required fields"))?;
             let _ = fs::create_dir_all(&dir);
             let _ = fs::write(&po, &a);
             let _ = fs::write(&pc, &b);
+            let _ = fs::write(&pi, &i);
             *OFFS.lock().unwrap() = Some((now, o));
             Ok(o)
         }
-        (Err(e), _) | (_, Err(e)) => {
+        Err(e) => {
             // offline: work with the old cache if there is one
-            let a = fs::read_to_string(&po).map_err(|_| e.clone())?;
-            let b = fs::read_to_string(&pc).map_err(|_| e.clone())?;
-            let o = parse(&a, &b).ok_or(e)?;
+            let o = cached().ok_or::<String>(e)?;
             *OFFS.lock().unwrap() = Some((now, o));
             Ok(o)
         }
@@ -258,11 +265,17 @@ fn scan(p: &Proc, client: u64, o: Offsets) -> Vec<LobbyPlayer> {
     vec![]
 }
 
-fn read_once(force: bool) -> Result<Vec<LobbyPlayer>, String> {
+// game: version of the installed CS2
+fn read_once(force: bool, game: Option<u32>) -> Result<Vec<LobbyPlayer>, String> {
     let (pid, faceit) = find_cs2();
     if faceit { return Err(t!("FACEIT anti-cheat is running: game memory is not read on FACEIT").into()); }
     let pid = pid.ok_or(t!("CS2 is not running"))?;
-    let o = offsets(force)?;
+    let mut o = offsets(force)?;
+    // offsets of an older version point at random places, so the game's memory isn't touched with them at all
+    if game.is_some_and(|g| o.game < g) {
+        o = offsets(true)?;
+        if game.is_some_and(|g| o.game < g) { return Err(crate::i18n::tr(OUTDATED).into()); }
+    }
     let client = client_base(pid).ok_or(t!("CS2 is still loading"))?;
     let h = unsafe { OpenProcess(PROCESS_VM_READ, 0, pid) };
     if h.is_null() { return Err(t!("Windows denied access to the CS2 process").into()); }
@@ -272,10 +285,11 @@ fn read_once(force: bool) -> Result<Vec<LobbyPlayer>, String> {
 
 // Players on the server you're on. Empty means not in a match (menu, map loading).
 // in_match comes from GSI: if we're surely on a server and found nobody, the dump doesn't fit this game version.
-pub fn players(in_match: bool) -> Result<Vec<LobbyPlayer>, String> {
-    let got = read_once(false)?;
+pub fn players(in_match: bool, cs2: &str) -> Result<Vec<LobbyPlayer>, String> {
+    let game = crate::gamever::read(cs2).and_then(|b| version_number(&b.patch));
+    let got = read_once(false, game)?;
     if !got.is_empty() || !in_match { return Ok(got); }
-        let again = read_once(true)?; // fresh dump from GitHub
+        let again = read_once(true, game)?; // fresh dump from GitHub
     if again.is_empty() { Err(crate::i18n::tr(OUTDATED).into()) } else { Ok(again) }
 }
 
@@ -519,4 +533,20 @@ pub fn profile(steamid: &str, map: &str, key: &str) -> Result<LobbyProfile, Stri
         _ => p.friends_hidden = true,
     }
     Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dump_version_is_compared_with_the_game() {
+        assert_eq!(version_number("1.42.0.2"), Some(14202));
+        assert_eq!(version_number(""), None);
+        let client = r#"{"client.dll":{"classes":{"CCSPlayerController":{"fields":{}},"C_BaseEntity":{"fields":{"m_iTeamNum":1003}},
+            "CBasePlayerController":{"fields":{"m_steamID":1920,"m_iszPlayerName":1776}}}}}"#;
+        let o = parse(r#"{"client.dll":{"dwEntityList":100}}"#, client, r#"{"build_number":14201,"timestamp":"x"}"#).unwrap();
+        assert!(o.game < version_number("1.42.0.2").unwrap());
+        assert!(parse(r#"{"client.dll":{"dwEntityList":100}}"#, client, "{}").is_none());
+    }
 }
