@@ -159,6 +159,17 @@ fn split_gaps(c: &Clip, group: u32) -> Vec<Part> {
         .collect()
 }
 
+// Right after a match people quit, and the clip would end with the player's body standing there without them
+fn cut_at_leaving(c: &mut Value, over: Option<u32>, left: Option<u32>) {
+    let end = c["end"].as_i64().unwrap_or(0);
+    if let Some(over) = over.filter(|&o| (o as i64) < end) {
+        c["over"] = json!(over);
+        if let Some(l) = left.map(|l| l as i64 - 8).filter(|&l| l < end) {
+            c["end"] = json!(l.max(over as i64 + 8));
+        }
+    }
+}
+
 fn account_id(steamid: &str) -> u64 {
     steamid.parse::<u64>().map_or(0, |v| v.saturating_sub(STEAM64_BASE))
 }
@@ -203,6 +214,7 @@ fn clips(inp: &Input) -> Result<(Vec<Value>, Vec<usize>), String> {
                     "hits": hits,
                     "hsTicks": c.hs_ticks,
                     "shotTicks": c.shot_ticks,
+                    "endsRound": c.ends_round && pt.part + 1 == pt.parts,
                 });
                 if let Some(g) = pt.group {
                     j["group"] = json!(g);
@@ -337,7 +349,8 @@ impl Input {
         let crf = if self.ultra() { crf.saturating_sub(2).max(12) } else { crf };
         let (vi, vh) = self.sources.first().map_or((0, 0), |s| s.voice(&cs.voice));
         let px = fx.pixel_parts();
-        let music = (fx.pixel && fx.pixel_track > 0).then(|| {
+        // the user's own track goes instead of the Pixel world one
+        let music = (fx.pixel && fx.pixel_track > 0 && cs.music.is_none()).then(|| {
             json!({
                 "path": crate::rec::pixel::music_file(fx.pixel_track), "offset": 0.0, "flow": true,
                 "musicVol": crate::rec::pixel::MUSIC_VOL, "gameVol": 1.0,
@@ -419,6 +432,20 @@ pub fn check(inp: &Input) -> Result<Vec<Issue>, String> {
         .unwrap_or_default())
 }
 
+/// Finished videos as the picked moments and settings make them now, nothing is started
+pub fn videos(inp: &Input) -> Result<Vec<crate::rec::render::Video>, String> {
+    let (mut clips, _) = clips(inp)?;
+    for c in &mut clips {
+        // whether the third-person shot fits is only known at the render, usually it does
+        if let Some(kill) = c["insertReq"]["kill"].as_i64() {
+            c["inserts"] = json!([{ "kill": kill, "from": kill - crate::cinecam::BEFORE, "to": kill + crate::cinecam::AFTER, "xml": "" }]);
+        }
+    }
+    let demo = inp.sources.first().map(|s| s.demo.clone()).unwrap_or_default();
+    let job = serde_json::from_value(inp.job(&demo, &inp.hlae, "", clips)).map_err(|e| t!("render job: {e}", e))?;
+    Ok(crate::rec::render::videos(&job))
+}
+
 pub fn cs2_running() -> bool {
     crate::rec::render::process_running("cs2.exe")
 }
@@ -434,6 +461,18 @@ pub fn start(inp: Input, sink: Sink, stage: &dyn Fn(String), stop: &AtomicBool) 
     stopped()?;
     stage("ffmpeg...".into());
     crate::rec::ffmpeg::ensure_ffmpeg(sink.clone(), hlae.clone())?;
+    stopped()?;
+    // before the game starts: without the track there's no point in recording for it
+    let track = match &inp.clip.music {
+        None => Value::Null,
+        Some(t) => {
+            stage(t!("getting the track...").into());
+            let ff = crate::ffmpeg::find(&hlae).unwrap_or_default();
+            let a = crate::music::load::audio(t, &ff, &|_| {}, stop)
+                .map_err(|e| t!("The track \"{name}\" isn't ready: {why} Or remove it in the Sound step.", name = t.title, why = e.text()))?;
+            json!({ "path": a.path, "volume": inp.clip.music_vol })
+        }
+    };
     stopped()?;
     if inp.clip.fx.rtx {
         stage(t!("preparing ReShade...").into());
@@ -505,15 +544,27 @@ pub fn start(inp: Input, sink: Sink, stage: &dyn Fn(String), stop: &AtomicBool) 
     // skins: every "demo + player" pair plays from its own repainted copy, the original stays untouched
     let multi = clips.iter().any(|c| c["demo"].is_string());
     let mut demo = inp.sources.first().map(|s| s.demo.clone()).unwrap_or_default();
-    let painted: Vec<usize> = (0..inp.sources.len()).filter(|&si| !inp.sources[si].skins.is_empty()).collect();
+    // clips of the match's last round: the copy of the demo comes without the end of match screen (skins.rs)
+    let last_round = |si: usize| inp.sources[si].clips.iter().any(|c| c.steamid == inp.sources[si].player && c.next_start.is_none());
+    // one demo has one copy, even with several players in it
+    let no_end = |si: usize| if multi { last_round(si) } else { (0..inp.sources.len()).any(last_round) };
+    let mut painted: Vec<usize> = (0..inp.sources.len()).filter(|&si| !inp.sources[si].skins.is_empty() || (multi && last_round(si))).collect();
+    if painted.is_empty() && !inp.sources.is_empty() && no_end(0) { painted.push(0); }
     for (k, &si) in painted.iter().enumerate() {
         stopped()?;
         let so = &inp.sources[si];
-        stage(if painted.len() > 1 { t!("repainting demo {k}/{n}...", k = k + 1, n = painted.len()) } else { t!("repainting demo...").into() });
+        stage(if so.skins.is_empty() { t!("preparing demo...").into() } else if painted.len() > 1 { t!("repainting demo {k}/{n}...", k = k + 1, n = painted.len()) } else { t!("repainting demo...").into() });
         let dst = work.join(if multi { format!("skins_{k}.dem") } else { "skins.dem".into() });
         let dst = dst.to_string_lossy().into_owned();
         let ranges = mine(si).map(|i| range(&clips[i])).map(|r| (r[0].max(0) as u32, r[1].max(0) as u32)).collect();
-        crate::skins::rewrite_skins(so.demo.clone(), dst.clone(), so.player.clone(), ranges, so.skins.plan())?;
+        let plan = (!so.skins.is_empty()).then(|| so.skins.plan());
+        // replays of a clip that ends its round start right from the round's end
+        let seeks = clips.iter().enumerate().filter(|(i, c)| (!multi || src[*i] == si) && c["endsRound"] == true)
+            .filter_map(|(_, c)| c["cine"]["victims"][0]["kill"].as_u64()).map(|k| k as u32 - crate::rec::render::REPLAY_LEAD).collect();
+        let r = crate::skins::rewrite_demo(so.demo.clone(), dst.clone(), crate::skins::Rewrite { steamid: so.player.clone(), ranges, plan, no_end: no_end(si), seeks })?;
+        for i in mine(si).collect::<Vec<_>>() {
+            cut_at_leaving(&mut clips[i], r.over, r.left);
+        }
         if multi {
             for i in mine(si).collect::<Vec<_>>() {
                 clips[i]["demo"] = json!(dst);
@@ -555,7 +606,9 @@ pub fn start(inp: Input, sink: Sink, stage: &dyn Fn(String), stop: &AtomicBool) 
         }
     }
     stage(String::new());
-    let job = serde_json::from_value(inp.job(&demo, &hlae, &stamp, clips)).map_err(|e| t!("render job: {e}", e))?;
+    let mut job = inp.job(&demo, &hlae, &stamp, clips);
+    job["track"] = track;
+    let job = serde_json::from_value(job).map_err(|e| t!("render job: {e}", e))?;
     crate::rec::render::start_render(sink, job)
 }
 
@@ -566,6 +619,22 @@ pub fn cancel() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_ends_before_the_player_leaves() {
+        let clip = |over, left| {
+            let mut c = json!({ "start": 1000, "end": 1448 });
+            cut_at_leaving(&mut c, over, left);
+            (c["end"].as_i64().unwrap(), c["over"].as_i64())
+        };
+        assert_eq!(clip(Some(1320), Some(1438)), (1430, Some(1320)));
+        assert_eq!(clip(Some(1320), None), (1448, Some(1320)));
+        assert_eq!(clip(Some(1320), Some(9000)), (1448, Some(1320)));
+        assert_eq!(clip(Some(1320), Some(1321)), (1328, Some(1320)));
+        // the match ended after the clip, or this isn't the last round
+        assert_eq!(clip(Some(5000), Some(5100)), (1448, None));
+        assert_eq!(clip(None, None), (1448, None));
+    }
 
     #[test]
     fn job_parses_in_render() {

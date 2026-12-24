@@ -22,6 +22,7 @@ mod update_view;
 mod reveal;
 mod glide;
 mod shift;
+mod music_view;
 mod overlay;
 mod pixel_view;
 mod player;
@@ -154,6 +155,7 @@ pub enum Msg {
     Archive(archive_view::AMsg),
     Demo(demo_view::DMsg),
     Clip(studio::CMsg),
+    Music(music_view::MMsg),
     Px(pixel_view::PxMsg),
     Skin(skins_view::SkMsg),
     Render(render_view::RMsg),
@@ -284,6 +286,7 @@ struct App {
     demo: demo_view::DemoUi,
     clip: clipforge_core::clip::ClipSettings,
     px: pixel_view::PxUi,
+    mus: music_view::MusicUi,
     sk: skins_view::SkUi,
     rend: render_view::RenderUi,
     hist: history_view::HistUi,
@@ -342,6 +345,7 @@ impl App {
             demo: demo_view::DemoUi::default(),
             clip: clipforge_core::clip::ClipSettings::default(),
             px: pixel_view::PxUi::default(),
+            mus: music_view::MusicUi::default(),
             sk: skins_view::SkUi::default(),
             rend: render_view::RenderUi::default(),
             hist: history_view::HistUi::load(),
@@ -473,7 +477,7 @@ impl App {
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         if !matches!(msg, Msg::Frame(_) | Msg::Sample(_) | Msg::ToastPoll | Msg::Gsi(_) | Msg::Lobby(_) | Msg::Refreshed(_) | Msg::Setup(setup_view::SuMsg::Poll) | Msg::Upd(update_view::UMsg::Poll) | Msg::Render(render_view::RMsg::Poll))
-            && !matches!(msg, Msg::Px(pixel_view::PxMsg::Tick(_) | pixel_view::PxMsg::Shot(..) | pixel_view::PxMsg::Move(_)))
+            && !matches!(msg, Msg::Px(pixel_view::PxMsg::Tick(_) | pixel_view::PxMsg::Shot(..) | pixel_view::PxMsg::Move(_)) | Msg::Music(music_view::MMsg::Tick))
          {
             self.now = Instant::now();
             self.poke = self.now;
@@ -601,10 +605,11 @@ impl App {
                         }
                     }
                 }
-                return Task::batch([t, self.sk_sync(), open]);
+                return Task::batch([t, self.sk_sync(), open, self.music_enter()]);
             }
             Msg::Clip(m) => return self.clip_update(m),
             Msg::Px(m) => return self.px_update(m),
+            Msg::Music(m) => return self.music_update(m),
             Msg::Skin(m) => return self.skin_update(m),
             Msg::Render(m) => {
                 let t = self.render_update(m);
@@ -623,6 +628,9 @@ impl App {
                 }
                 if self.tab == 4 && self.gl_open() {
                     return self.gallery_update(gallery_view::GMsg::Play);
+                }
+                if self.music_here() {
+                    return self.music_update(music_view::MMsg::Space);
                 }
             }
                 // "Open" in a notification: bring the app window forward, on Home
@@ -656,6 +664,7 @@ impl App {
                 self.now = Instant::now();
                 if i != self.tab {
                     self.gl.stop();
+                    self.mus.leave();
                     self.tab = i;
                     self.shown = self.now;
                     self.ink_y.go(tab_y(i), self.now);
@@ -707,6 +716,7 @@ impl App {
                 // demos can be dropped into the window from any tab, they go to the archive
                 iced::Event::Window(window::Event::FileHovered(_)) => Some(Msg::Archive(archive_view::AMsg::DragOver(true))),
                 iced::Event::Window(window::Event::FilesHoveredLeft) => Some(Msg::Archive(archive_view::AMsg::DragOver(false))),
+                iced::Event::Window(window::Event::FileDropped(p)) if music_view::is_audio(&p) => Some(Msg::Music(music_view::MMsg::Dropped(p))),
                 iced::Event::Window(window::Event::FileDropped(p)) => Some(Msg::Archive(archive_view::AMsg::Dropped(p.to_string_lossy().into_owned()))),
                 // Tab shows the table in the whole-match 3D while held
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab), .. }) => {
@@ -748,6 +758,9 @@ impl App {
             subs.push(s);
         }
         if let Some(s) = self.px_sub() {
+            subs.push(s);
+        }
+        if let Some(s) = self.music_sub() {
             subs.push(s);
         }
         if let Some(s) = self.bc_sub() {

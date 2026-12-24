@@ -74,6 +74,13 @@ pub struct Clip {
     // spliced right after the kill in slow motion
     #[serde(default)]
     pub inserts: Vec<Insert>,
+    // the tick the match was over, when it's inside the clip
+    #[serde(default)]
+    pub over: Option<u32>,
+    // small speed changes that put the kills on beats of the track: seconds of the finished clip as it would
+    // be without them, and the factor (place_track)
+    #[serde(skip)]
+    pub speed: Vec<(f64, f64, f64)>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -184,6 +191,9 @@ pub struct Job {
     stamp: String,
     #[serde(default)]
     music: Option<MusicJob>,
+    // the picked track: fitted to the kills and put under the finished videos (place_track, add_track)
+    #[serde(default)]
+    track: Option<TrackJob>,
     // "Rebuild without the game": take the last render's raw recording and apply effects again
     #[serde(default)]
     reuse_last: bool,
@@ -229,9 +239,10 @@ fn three() -> u32 { 3 }
 const MAX_REC_FPS: u32 = 960;
 
 // How many times more often we record than the final video: blur gets the chosen subframe count
-// (within MAX_REC_FPS), slow-mo and choruses get at least 3 so the slowdown uses real frames
+// (within MAX_REC_FPS), slow-mo and choruses get at least 3 so the slowdown uses real frames, the small
+// speed changes for a track get 2
 fn rec_mult(j: &Job) -> u32 {
-    let need = if j.slowmo || j.edit_fx || j.clips.iter().any(|c| !c.drops.is_empty()) { 3 } else { 1 };
+    let need = if j.slowmo || j.edit_fx || j.clips.iter().any(|c| !c.drops.is_empty()) { 3 } else if j.track.is_some() { 2 } else { 1 };
     let blur = if j.blur { j.blur_samples.clamp(3, (MAX_REC_FPS / j.fps.max(1)).max(3)) } else { 1 };
     need.max(blur)
 }
@@ -468,6 +479,176 @@ fn flow_music(j: &mut Job) {
         cl.music_fade_in = Some(first);
         cl.music_fade_out = Some(last);
     }
+}
+
+#[derive(Deserialize, Clone)]
+pub struct TrackJob {
+    pub path: PathBuf,
+    /// 0..1, the user's balance
+    pub volume: f32,
+}
+
+// The sound of the track for every finished video, and where each clip is in it
+#[derive(Default)]
+struct Placed {
+    // (video, second in it) by clip number
+    clips: Vec<(usize, f64)>,
+    // (sound file, clips in the video)
+    videos: Vec<(PathBuf, usize)>,
+}
+
+// The same fit as in "Listen with kills": bends the clips a little so that the kills land on beats and writes
+// one sound file per video. The files are put under the videos at the very end, when all merging is done.
+fn place_track(j: &mut Job, ff: &Path, dir: &Path) -> Result<Placed, String> {
+    use crate::music::{fit, load, mix};
+    let Some(t) = j.track.clone() else { return Ok(Placed::default()) };
+    let pcm = load::decode(ff, &t.path).map_err(|e| e.text())?;
+    let rhythm = load::rhythm(&t.path, &pcm);
+    let mut out = Placed::default();
+    let mut i = 0;
+    for (n, v) in videos(j).iter().enumerate() {
+        let f = fit::fit(&rhythm, &v.timeline);
+        let file = dir.join(format!("track_{n}.wav"));
+        mix::write_wav(&file, &load::music(&pcm, &rhythm, v, &f, t.volume)).map_err(|e| e.to_string())?;
+        let starts: Vec<f64> = std::iter::once(0.0).chain(v.timeline.cuts.iter().copied()).collect();
+        let mut at = 0.0;
+        for (k, &from) in starts.iter().enumerate() {
+            let len = out_duration(j, &j.clips[i]);
+            let segs = clip_segs(j, &j.clips[i]);
+            let (speed, end) = clip_speed(&f.speed, (from, len), at, &v.timeline.kills, &insert_windows(&segs, &j.clips[i]));
+            j.clips[i].speed = speed;
+            out.clips.push((n, at));
+            // the next one starts under the end of this one in a reel, and right after it inside a moment
+            at = end - starts.get(k + 1).map_or(0.0, |&next| (from + len - next).max(0.0));
+            i += 1;
+        }
+        out.videos.push((file, starts.len()));
+    }
+    Ok(out)
+}
+
+// The part of the video's speed changes that falls on one clip: it is at from..from + len of the video, and at
+// second `at` of the changed one. Returns the clip's own list and where it ends. Transitions have a fixed length,
+// so a clip may start a few hundredths off its place: the part before its first kill takes that up. An insert plays at one speed.
+fn clip_speed(speed: &[(f64, f64, f64)], (from, len): (f64, f64), at: f64, kills: &[crate::music::fit::Kill], inserts: &[(f64, f64)]) -> (Vec<(f64, f64, f64)>, f64) {
+    use crate::music::fit::map;
+    let mut marks: Vec<f64> = speed.iter().map(|s| s.1 - from).filter(|&t| inserts.iter().all(|w| t <= w.0 || t >= w.1)).collect();
+    marks.extend(inserts.iter().flat_map(|w| [w.0, w.1]));
+    // back in place before the first kill
+    marks.extend(kills.iter().map(|k| k.at - from - 0.12).find(|&t| t > 0.0));
+    marks.retain(|&t| t > 0.3 && t < len - 0.02);
+    marks.push(len);
+    marks.sort_by(f64::total_cmp);
+    marks.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+    let (mut a, mut ta, mut out) = (0.0, at, Vec::new());
+    for b in marks {
+        let tb = map(speed, from + b);
+        if tb - ta > 1e-6 && b > a {
+            out.push((a, b, (b - a) / (tb - ta)));
+            (a, ta) = (b, tb);
+        }
+    }
+    (out, ta)
+}
+
+// Second of the file its picture starts at: merging leaves it a frame or two after zero, together with the game's sound
+fn video_start(ff: &Path, video: &Path) -> f64 {
+    let mut cmd = Command::new(ff);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-copyts", "-i"]).arg(video)
+        .args(["-map", "0:v", "-c", "copy", "-frames:v", "1", "-f", "framecrc", "-"]);
+    no_window(&mut cmd);
+    let out = cmd.output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    first_pts(&out).filter(|t| (0.0..0.5).contains(t)).unwrap_or(0.0)
+}
+
+fn first_pts(framecrc: &str) -> Option<f64> {
+    let (n, d) = framecrc.lines().find_map(|l| l.strip_prefix("#tb 0: "))?.trim().split_once('/')?;
+    let pts: f64 = framecrc.lines().find(|l| !l.starts_with('#'))?.split(',').nth(2)?.trim().parse().ok()?;
+    Some(pts * n.parse::<f64>().ok()? / d.parse::<f64>().ok()?)
+}
+
+// Puts the track under a finished video, the picture is copied as it is. `last`: the track was made for exactly
+// this video and fades out by itself, otherwise (a crashed game, a clip kept from a reel) it fades out here.
+fn add_track(ff: &Path, video: &Path, wav: &Path, at: f64, last: bool) -> bool {
+    let Some(secs) = media_duration(ff, video) else { return false };
+    let tmp = video.with_extension("track.mp4");
+    // the track goes from the first frame, not from the start of the file
+    let from = at - video_start(ff, video);
+    let wait = if from < 0.0 { format!("adelay=delays={}S:all=1", (-from * 48000.0).round()) } else { "anull".into() };
+    let fade = if last { String::new() } else { format!(",afade=t=out:st={:.3}:d=1.2", (secs - 1.2).max(0.0)) };
+    let run = |game: bool| {
+        let mut cmd = Command::new(ff);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"]).arg(video)
+            .args(["-ss", &format!("{:.4}", from.max(0.0)), "-i"]).arg(wav);
+        let g = if game {
+            format!("[1:a]{wait}{fade}[m];[0:a]{AUDIO_FMT}[g];[g][m]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.8:level=disabled[a]")
+        } else {
+            format!("[1:a]{wait}{fade}[a]")
+        };
+        cmd.args(["-filter_complex", &g, "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-t", &format!("{secs:.3}"), "-movflags", "+faststart"]).arg(&tmp);
+        no_window(&mut cmd);
+        cmd.status().is_ok_and(|s| s.success()) && fs::metadata(&tmp).is_ok_and(|m| m.len() > 0)
+    };
+    // a recording without the game's sound has nothing to mix with
+    let ok = (run(true) || run(false)) && fs::rename(&tmp, video).is_ok();
+    if !ok { let _ = fs::remove_file(&tmp); }
+    ok
+}
+
+/// A finished video as these settings make it: where its kills and shots are. A track is fitted to it (crate::music)
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Video {
+    pub timeline: crate::music::fit::Timeline,
+    /// the player's shots, seconds of the video
+    pub shots: Vec<f64>,
+    pub rounds: Vec<u32>,
+}
+
+// Same files as flow_music sees: a reel is one video, otherwise every moment is
+pub(crate) fn videos(j: &Job) -> Vec<Video> {
+    let same = |a: &Clip, b: &Clip| a.group.is_some() && a.group == b.group;
+    let mut out: Vec<Video> = Vec::new();
+    let mut i = 0;
+    while i < j.clips.len() {
+        // pieces of one moment
+        let n = 1 + j.clips[i + 1..].iter().take_while(|c| same(c, &j.clips[i])).count();
+        let moment = &j.clips[i..i + n];
+        i += n;
+        if out.is_empty() || !j.merge {
+            out.push(Video::default());
+        } else if let Some(v) = out.last_mut() {
+            // clips of a reel flow into each other
+            v.timeline.secs = (v.timeline.secs - REEL_XFADE).max(0.0);
+        }
+        let Some(v) = out.last_mut() else { continue };
+        let kills = moment.iter().map(|c| c.kill_ticks.len()).sum::<usize>();
+        let last = moment.iter().flat_map(|c| &c.kill_ticks).max();
+        v.rounds.push(moment[0].round);
+        for cl in moment {
+            let from = v.timeline.secs;
+            if from > 0.0 { v.timeline.cuts.push(from); }
+            let segs = clip_segs(j, cl);
+            let at = |tick: u32| from + out_time(&segs, tick.saturating_sub(cl.start) as f64 / TICKRATE);
+            for &k in &cl.kill_ticks {
+                // the kill that ends the biggest moment is the one for the drop
+                let end = if Some(&k) == last { 0.6 + 0.25 * kills as f32 } else { 0.0 };
+                let hs = if cl.hs_ticks.contains(&k) { 0.25 } else { 0.0 };
+                v.timeline.kills.push(crate::music::fit::Kill { at: at(k), weight: 1.0 + hs + end });
+            }
+            v.shots.extend(cl.shot_ticks.iter().filter(|&&t| t >= cl.start && t <= cl.end).map(|&t| at(t)));
+            let len = out_duration(j, cl);
+            let mut acc = from;
+            for &(a, b, s) in &segs {
+                let d = b.map_or(from + len - acc, |b| (b - a) / s);
+                if s < 0.99 { v.timeline.slow.push((acc, (acc + d).min(from + len))); }
+                acc += d;
+            }
+            v.timeline.secs = from + len;
+        }
+        v.timeline.kills.sort_by(|a, b| a.at.total_cmp(&b.at));
+        v.shots.sort_by(f64::total_cmp);
+    }
+    out
 }
 
 // A camera punch on every beat: the frame zooms in sharply and lets go over ~0.13 s, in shake mode
@@ -720,6 +901,11 @@ const INSERT_SPEED: f64 = 0.4;
 // with inserts the clip is cut a moment after the kill, the insert (from the end of the recording) plays
 // slowed down, and the clip goes on from where the insert ends.
 fn clip_segs(j: &Job, cl: &Clip) -> Vec<(f64, Option<f64>, f64)> {
+    crate::music::fit::compose(&own_segs(j, cl), &cl.speed)
+}
+
+// The same without the track's speed changes
+fn own_segs(j: &Job, cl: &Clip) -> Vec<(f64, Option<f64>, f64)> {
     let mut segs = if !j.slowmo && cl.drops.is_empty() {
         vec![(0.0, None, 1.0)]
     } else {
@@ -896,9 +1082,9 @@ const AUDIO_FMT: &str = "aresample=48000,aformat=channel_layouts=stereo";
 
 // Insert audio (48 kHz input). Time stretching made gunfire metallic, so the insert has a bed slowed together
 // with the pitch and cut to the lows (the sample count stays, so the length matches the slowed video; the
-// rate is for INSERT_SPEED 0.4), and over it the real shot at normal speed on the hit: only lows and mids
+// rate follows the speed), and over it the real shot at normal speed on the hit: only lows and mids
 // (the headshot ding is cut off), more bass and a short echo.
-const INSERT_BED: &str = "asetrate=19200,aresample=48000,lowpass=f=600,volume=1.1";
+const INSERT_BED: &str = "aresample=48000,lowpass=f=600,volume=1.1";
 const INSERT_SHOT: &str = "lowpass=f=1000:p=2,lowpass=f=1400,bass=g=6:f=110,afade=t=out:st=0.18:d=0.12,volume=1.3,aecho=0.8:0.7:110|230:0.3|0.16";
 
 fn has_rubberband(ff: &Path) -> bool {
@@ -994,14 +1180,15 @@ fn post_filter(j: &Job, cl: &Clip, has_audio: bool, rubberband: bool, hud: Optio
             // insert: a muffled slowed-down bed and the real shot at normal speed right on the hit
             let k = ins_sorted.get(m).map_or(0.344, |x| x.kill.saturating_sub(x.from) as f64 / TICKRATE);
             let (sa, delay) = (a + k - 0.07, ((k - 0.07) / s * 1000.0).max(0.0).round() as u32);
+            let rate = 48000.0 * s;
             g += &format!(
-                "[r{i}]atrim={},asetpts=PTS-STARTPTS,{INSERT_BED}[bd{i}];[q{m}]atrim=start={sa:.3}:end={:.3},asetpts=PTS-STARTPTS,{INSERT_SHOT},adelay=delays={delay}:all=1[sh{i}];\
+                "[r{i}]atrim={},asetpts=PTS-STARTPTS,asetrate={rate:.0},{INSERT_BED}[bd{i}];[q{m}]atrim=start={sa:.3}:end={:.3},asetpts=PTS-STARTPTS,{INSERT_SHOT},adelay=delays={delay}:all=1[sh{i}];\
                  [bd{i}][sh{i}]amix=inputs=2:duration=first:normalize=0[a{i}];",
                 range(a, b), sa + 0.3
             );
             m += 1;
         } else {
-            let fx = if s < 1.0 { format!(",{}", stretch(s, rubberband)) } else { String::new() };
+            let fx = if (s - 1.0).abs() > 1e-4 { format!(",{}", stretch(s, rubberband)) } else { String::new() };
             g += &format!("[r{i}]atrim={},asetpts=PTS-STARTPTS{fx}[a{i}];", range(a, b));
         }
         concat_in += &format!("[a{i}]");
@@ -1258,6 +1445,7 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
         // the replay ran without voice chat, voices come back for the next clip
         let mute_reps = !reps.is_empty() && !j.replay_voice;
         if mute_reps { end += &voice; }
+        if cl.over.is_some() { end += "cl_demo_predict 1\n"; }
         let last_in_demo = group_end(i) == i + 1;
         if leaves_clip(cl) && !last_in_demo {
         // after a replay, restore the schedule of the remaining clips
@@ -1298,8 +1486,11 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
             files.push((format!("cf_{i}_vic{r}"), format!("spec_player {v}\n")));
                 // no voice chat during the replay: it would replay after seeking, over someone else's view
             let mute = if mute_reps { "tv_listen_voice_indices 0\ntv_listen_voice_indices_h 0\n" } else { "" };
+                // TrueView (the game replaying the player's own input) loses its clock once the match is over:
+                // the view jumps between two places every frame. Off for a replay that runs past that moment
+            let calm = if cl.over.is_some_and(|o| to > o) { "cl_demo_predict 0\n" } else { "" };
             files.push((format!("cf_{i}_rep{r}"), format!(
-                "{mute}mirv_cmd clear\nmirv_cmd addAtTick {} \"exec cf_{i}_vic{r}\"\nmirv_cmd addAtTick {} \"exec cf_{i}_vic{r}\"\nmirv_cmd addAtTick {to} \"exec {next}\"\nspec_player {v}\ndemo_gototick {from}\n",
+                "{mute}{calm}mirv_cmd clear\nmirv_cmd addAtTick {} \"exec cf_{i}_vic{r}\"\nmirv_cmd addAtTick {} \"exec cf_{i}_vic{r}\"\nmirv_cmd addAtTick {to} \"exec {next}\"\nspec_player {v}\ndemo_gototick {from}\n",
                 from + 1, from + 8
             )));
         }
@@ -1382,6 +1573,8 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
 // How many ticks the replay runs after the victim dies (~0.75 s): you see them fall instead of a cut on the shot.
 // Clip length is computed with this REPLAY_TAIL too.
 const REPLAY_TAIL: u32 = 48;
+// and how many before the kill it starts
+pub(crate) const REPLAY_LEAD: u32 = 77;
 
 // Kill replays through victims' eyes, in order: (tick we seek from, tick it ends, victim slot).
 // Each starts ~1.2 s before the kill and runs REPLAY_TAIL past it. The old format (last kill only) works too.
@@ -1392,7 +1585,7 @@ fn replays(cl: &Clip) -> Vec<(u32, u32, u8)> {
     } else {
         cn.victim_slot.map(|s| vec![(cn.kill, s)]).unwrap_or_default()
     };
-    list.into_iter().map(|(k, s)| (k.saturating_sub(77).max(cl.start), k + REPLAY_TAIL, s)).collect()
+    list.into_iter().map(|(k, s)| (k.saturating_sub(REPLAY_LEAD).max(cl.start), k + REPLAY_TAIL, s)).collect()
 }
 
 fn replay_secs(cl: &Clip) -> f64 {
@@ -1551,6 +1744,10 @@ fn settled(d: &Path, sizes: &mut HashMap<PathBuf, (u64, u32)>) -> bool {
 
 // Finished clip length: recording from start to end plus the slow-mo stretch
 fn out_duration(j: &Job, cl: &Clip) -> f64 {
+    if !cl.speed.is_empty() {
+        let all = insert_base(cl);
+        return clip_segs(j, cl).iter().map(|&(a, b, s)| (b.unwrap_or(all) - a) / s).sum();
+    }
     if !cl.inserts.is_empty() {
         return clip_segs(j, cl).iter().map(|&(a, b, s)| b.map_or(0.0, |b| (b - a) / s)).sum();
     }
@@ -1818,9 +2015,13 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
     if let Ok(dirs) = fs::read_dir(work.parent().unwrap_or(&work)) {
         for d in dirs.flatten().map(|e| e.path()).filter(|p| *p != work) {
             let _ = fs::remove_file(d.join("skins.dem"));
+            // sound of a render that didn't get to its end
+            for n in 0.. { if fs::remove_file(d.join(format!("track_{n}.wav"))).is_err() { break; } }
             let _ = fs::remove_dir(&d);
         }
     }
+    let ff = crate::rec::ffmpeg::find(&job.hlae).unwrap_or_default();
+    let placed = place_track(&mut job, &ff, &work)?;
     let reuse = job.reuse_last;
     let out_dir = PathBuf::from(&job.out);
     let cache = out_dir.join(LAST_DIR);
@@ -1948,6 +2149,8 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
         let mut done_clips: Vec<crate::rec::toast::ToastClip> = Vec::new();
         // for each finished clip: (piece group, round, kills), to merge the pieces of one moment
         let mut done_info: Vec<(Option<u32>, u32, usize)> = Vec::new();
+        // clips in each finished file: number of the first one and how many
+        let mut done_from: Vec<(usize, usize)> = Vec::new();
         // file names given out in this render: in a reel from several demos two moments can share
         // round and kills ("R07 3K"), and the later one used to overwrite the earlier
         let mut names: HashSet<PathBuf> = HashSet::new();
@@ -2065,7 +2268,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                 had_no_video |= video_missing(d);
                 let clip = job.clips.get(i).cloned().unwrap_or_else(|| Clip {
                     account_id: 0, name: String::new(), round: 0, start: 0, end: 0, slot: 1,
-                    kill_ticks: vec![], hits: vec![], drops: vec![], music_start: None, cine: None, hs_ticks: vec![], shot_ticks: vec![], inserts: vec![], music_fade_in: None, music_fade_out: None, night: false, clean: false, demo: None, group: None, voice: None, tail: None,
+                    kill_ticks: vec![], hits: vec![], drops: vec![], music_start: None, cine: None, hs_ticks: vec![], shot_ticks: vec![], inserts: vec![], music_fade_in: None, music_fade_out: None, night: false, clean: false, demo: None, group: None, voice: None, tail: None, over: None, speed: vec![],
                 });
                             // "2026-10-30 15-40-12 R05 3K.mp4" sorts by time like the other videos in the folder
                 let dst = match &job.parts_dir {
@@ -2095,6 +2298,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                         name: dst.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
                     });
                     done_info.push((clip.group, clip.round, clip.kill_ticks.len()));
+                    done_from.push((i, 1));
                                     // a montage piece with the night look: raw footage (with depth and weapon mask streams) stays next to
                                     // the pieces, the next demo clears the cache, and it shows what HLAE recorded
                     if let (Some(pd), true) = (&job.parts_dir, clip.night) {
@@ -2197,9 +2401,10 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
         let runs = group_runs(&done_info);
         if runs.iter().any(|r| r.len() >= 2) {
             let mut merged = Vec::new();
+            let mut from = Vec::new();
             for r in runs {
                 let parts: Vec<PathBuf> = done_clips[r.clone()].iter().map(|c| PathBuf::from(&c.path)).collect();
-                if parts.len() < 2 { merged.extend(done_clips[r].iter().cloned()); continue; }
+                if parts.len() < 2 { merged.extend(done_clips[r.clone()].iter().cloned()); from.extend(done_from[r].iter().copied()); continue; }
                 let (_, round, _) = done_info[r.start];
                 let kills: usize = done_info[r.clone()].iter().map(|x| x.2).sum();
                 let dst = out.join(if kills > 0 { format!("{prefix} R{round:02} {kills}K.mp4") } else { format!("{prefix} R{round:02}.mp4") });
@@ -2209,18 +2414,26 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                         // "Before / after" compares the recording with a single clip, and the pieces are gone now
                     let gone: Vec<String> = parts.iter().map(|p| p.to_string_lossy().to_string()).collect();
                     compare.retain(|c| !gone.contains(&c.out));
+                    from.push((done_from[r.start].0, r.len()));
                     merged.push(crate::rec::toast::ToastClip {
                         path: dst.to_string_lossy().to_string(),
                         name: dst.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
                     });
                 } else {
                         // merge failed: the pieces stay as separate files, nothing is lost
-                    merged.extend(done_clips[r].iter().cloned());
+                    merged.extend(done_clips[r.clone()].iter().cloned());
+                    from.extend(done_from[r].iter().copied());
                 }
             }
             done_clips = merged;
+            done_from = from;
             let _ = fs::write(cache.join("compare.json"), serde_json::to_string(&compare).unwrap_or_default());
         }
+        // every file that stays gets the track: (file, number of its first clip, how many clips)
+        let mut with_track: Vec<(PathBuf, usize, usize)> = Vec::new();
+        let files = |clips: &[crate::rec::toast::ToastClip], from: &[(usize, usize)]| -> Vec<(PathBuf, usize, usize)> {
+            clips.iter().zip(from).map(|(c, &(i, n))| (PathBuf::from(&c.path), i, n)).collect()
+        };
         if job.merge && done_clips.len() >= 2 {
             let parts: Vec<PathBuf> = done_clips.iter().map(|c| PathBuf::from(&c.path)).collect();
             let reel = out.join(format!("{prefix} reel {} clips.mp4", parts.len()));
@@ -2230,7 +2443,9 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                 || reel_with_transitions(&ff, &parts, &reel, None, job.crf, job.edit_fx, job.pixel.sounds, &reel_progress)
                 || concat_clips(&ff, &parts, &reel, &cache.join("reel.ffconcat"));
             if made_reel {
-                if !job.keep_parts {
+                if job.keep_parts {
+                    with_track = files(&done_clips, &done_from);
+                } else {
                     let dir = cache.join("parts");
                     let _ = fs::create_dir_all(&dir);
                     for part in &parts {
@@ -2243,14 +2458,26 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                     }
                     let _ = fs::write(cache.join("compare.json"), serde_json::to_string(&compare).unwrap_or_default());
                 }
+                done_from = vec![(done_from[0].0, done_from.iter().map(|x| x.1).sum())];
                 done_clips = vec![crate::rec::toast::ToastClip {
                     path: reel.to_string_lossy().to_string(),
                     name: reel.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
                 }];
             }
         }
+        with_track.extend(files(&done_clips, &done_from));
+        let mut silent = false;
+        for (file, i, n) in &with_track {
+            let Some(&(v, at)) = placed.clips.get(*i) else { continue };
+            let (wav, all) = &placed.videos[v];
+            silent |= !add_track(&ff, file, wav, at, *n == *all);
+        }
+        for (wav, _) in &placed.videos { let _ = fs::remove_file(wav); }
+        let _ = fs::remove_dir(&work);
+        let _ = fs::remove_dir(out.join(".clipforge_tmp"));
         let _ = super::host::emit(&app, "render-progress", 100.0_f32);
         let _ = super::host::emit(&app, "render-done", out.to_string_lossy().to_string());
+        if silent { let _ = super::host::emit(&app, "render-warning", t!("The video is ready, but the track couldn't be put into it").to_string()); }
         // after render-done: it doesn't clear the error by itself, so the warning stays visible
         if let Some(msg) = &crash_msg { let _ = super::host::emit(&app, "render-warning", msg.clone()); }
         // the game window didn't outgrow the screen: clips are built, but without the resolution headroom
@@ -2325,6 +2552,34 @@ mod replay_voice_tests {
         j.clips.iter_mut().for_each(|c| c.group = Some(1));
         flow_music(&mut j);
         assert_eq!(got(&j), vec![(0.0, true, false), (len, false, true)]);
+    }
+
+    #[test]
+    fn videos_know_where_kills_are() {
+        let mut j = job(false);
+        for c in &mut j.clips {
+            c.cine = None;
+            c.kill_ticks = vec![c.start + 320, c.start + 640];
+            c.shot_ticks = vec![c.start + 310, c.start + 640, c.end + 5];
+        }
+        let third = j.clips[1].start + 700;
+        j.clips[1].kill_ticks.push(third);
+        let one = videos(&j);
+        assert_eq!(one.len(), 1);
+        let (t, len) = (&one[0].timeline, 1000.0 / 64.0);
+        assert!((t.secs - (2.0 * len - REEL_XFADE)).abs() < 1e-9);
+        assert_eq!((t.kills[0].at, t.kills[2].at), (5.0, len - REEL_XFADE + 5.0));
+        assert_eq!((one[0].shots.len(), t.cuts.clone(), t.slow.len()), (4, vec![len - REEL_XFADE], 0));
+        // the last kill of the bigger moment weighs the most
+        let top = t.kills.iter().max_by(|a, b| a.weight.total_cmp(&b.weight)).unwrap();
+        assert_eq!(top.at, t.kills[4].at);
+        // slow motion moves the second kill away, separate files start from zero
+        j.slowmo = true;
+        j.merge = false;
+        let two = videos(&j);
+        assert_eq!(two.len(), 2);
+        assert!(two[1].timeline.kills[1].at > 10.5 && !two[1].timeline.slow.is_empty());
+        assert!((two[0].timeline.secs - out_duration(&j, &j.clips[0])).abs() < 1e-9);
     }
 
     #[test]
@@ -2467,6 +2722,98 @@ mod replay_voice_tests {
         assert!(post_filter(&j, &j.clips[0], true, false, None, false).contains("tmix=frames=10:"));
         j.blur = false;
         assert!(!post_filter(&j, &j.clips[0], true, false, None, false).contains("tmix"));
+    }
+
+    #[test]
+    fn replay_past_the_match_end_goes_without_trueview() {
+        let mut j = job(false);
+        let (_, _, files) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
+        assert!(files.iter().all(|f| !f.1.contains("cl_demo_predict")));
+        let last = replays(&j.clips[0]).len() - 1;
+        j.clips[0].over = Some(replays(&j.clips[0])[last].1 - REPLAY_TAIL);
+        let (_, _, files) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
+        assert!(file(&files, &format!("cf_0_rep{last}")).contains("cl_demo_predict 0\n"));
+        assert!(file(&files, "cf_0_e").contains("cl_demo_predict 1\n"));
+    }
+
+    #[test]
+    fn track_speeds_put_every_kill_where_the_fit_wants_it() {
+        use crate::music::fit::map;
+        // merged into a reel, separate files, pieces of one moment, with slow-mo and an insert
+        for (merge, group, slowmo, insert) in [(true, false, false, false), (false, false, false, false), (true, true, false, false), (true, false, true, false), (true, false, false, true)] {
+            let mut j = job(false);
+            j.merge = merge;
+            j.slowmo = slowmo;
+            for c in &mut j.clips {
+                c.kill_ticks = vec![c.start + 200, c.start + 520, c.end - 64];
+                if group { c.group = Some(1); }
+                if insert { c.inserts = vec![Insert { kill: c.end - 64, from: c.end - 86, to: c.end - 13, xml: String::new() }]; }
+            }
+            let before = videos(&j);
+            let mut i = 0;
+            let mut want: Vec<Vec<f64>> = Vec::new();
+            for v in &before {
+                let cuts = [0.0, 0.2, 2.1, 3.0, 7.5, 9.0, 16.4, 20.0, v.timeline.secs + 5.0];
+                let speed: Vec<(f64, f64, f64)> = cuts.windows(2).enumerate().map(|(k, w)| (w[0], w[1], [1.0, 1.08, 0.93, 1.0, 1.05, 0.96, 1.1, 0.95][k])).collect();
+                want.push(v.timeline.kills.iter().map(|k| map(&speed, k.at)).collect());
+                let starts: Vec<f64> = std::iter::once(0.0).chain(v.timeline.cuts.iter().copied()).collect();
+                let mut at = 0.0;
+                for (k, &from) in starts.iter().enumerate() {
+                    let len = out_duration(&j, &j.clips[i]);
+                    let segs = clip_segs(&j, &j.clips[i]);
+                    let (s, end) = clip_speed(&speed, (from, len), at, &v.timeline.kills, &insert_windows(&segs, &j.clips[i]));
+                    j.clips[i].speed = s;
+                    at = end - starts.get(k + 1).map_or(0.0, |&next| (from + len - next).max(0.0));
+                    i += 1;
+                }
+                want.last_mut().unwrap().push(map(&speed, v.timeline.secs));
+            }
+            let after = videos(&j);
+            assert_eq!(after.len(), before.len());
+            for (v, w) in after.iter().zip(&want) {
+                let got: Vec<f64> = v.timeline.kills.iter().map(|k| k.at).chain([v.timeline.secs]).collect();
+                assert_eq!(got.len(), w.len());
+                for (a, b) in got.iter().zip(w) { assert!((a - b).abs() < 0.002, "{merge} {group} {slowmo} {insert}: {got:?} {w:?}"); }
+            }
+        }
+    }
+
+    #[test]
+    fn picture_start_is_read() {
+        assert_eq!(first_pts("#software: x\n#tb 0: 1/15360\n#media_type 0: video\n0,        256,        384,      128,   1000, 0x1\n"), Some(0.025));
+        assert_eq!(first_pts(""), None);
+    }
+
+    // Assembles the last recording again with a track under it, without CS2.
+    // CLIPFORGE_TEST_JOB=<job json>, its "out" has a copy of .clipforge_last
+    #[test]
+    #[ignore]
+    fn last_recording_with_a_track() {
+        let read = || -> Job { serde_json::from_str(&fs::read_to_string(std::env::var("CLIPFORGE_TEST_JOB").unwrap()).unwrap()).unwrap() };
+        let (j, mut fitted) = (read(), read());
+        let dir = std::env::temp_dir().join("clipforge_track_test");
+        fs::create_dir_all(&dir).unwrap();
+        place_track(&mut fitted, &crate::rec::ffmpeg::find(&j.hlae).unwrap(), &dir).unwrap();
+        let t = j.track.clone().unwrap();
+        let pcm = crate::music::load::decode(&crate::rec::ffmpeg::find(&j.hlae).unwrap(), &t.path).unwrap();
+        let rhythm = crate::music::load::rhythm(&t.path, &pcm);
+        for v in videos(&j) {
+            let f = crate::music::fit::fit(&rhythm, &v.timeline);
+            println!("track from {:.4}, off the beat ms {:?}", f.offset, f.kills.iter().map(|k| ((k.off * 1e4).round() / 10.0, k.div, k.drop)).collect::<Vec<_>>());
+        }
+        for v in videos(&fitted) { println!("{:.3} s, kills {:?}", v.timeline.secs, v.timeline.kills.iter().map(|k| (k.at * 1000.0).round() / 1000.0).collect::<Vec<_>>()); }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let t = std::time::Instant::now();
+        start_render(std::sync::Arc::new(move |e| { let _ = tx.lock().unwrap().send(e); }), j).unwrap();
+        for e in rx {
+            match e {
+                crate::rec::host::Ev::Done(d) => { println!("done {d} in {:?}", t.elapsed()); break; }
+                crate::rec::host::Ev::Error(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
     }
 
     #[test]

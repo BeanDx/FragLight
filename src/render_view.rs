@@ -74,7 +74,7 @@ pub struct RenderUi {
 }
 
 impl App {
-    fn render_input(&self) -> Option<Input> {
+    pub(crate) fn render_input(&self) -> Option<Input> {
         // a reel: other demos' moments first, then what's picked in the open one
         let mut sources = job::Source::from_reel(&self.demo.others());
         if let Some((parsed, player, rounds)) = self.demo.render_target() {
@@ -192,6 +192,7 @@ impl App {
 
     /// Starts a render of the given job (the setup wizard's test clip comes here too)
     pub(crate) fn launch_input(&mut self, inp: Input) -> Task<Msg> {
+        self.mus.leave();
         let r = &mut self.rend;
         r.running = true;
         r.error = None;

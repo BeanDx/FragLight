@@ -486,29 +486,40 @@ impl Follow {
 }
 
 fn sound(sh: &Arc<Shared>) -> Option<cpal::Stream> {
+    let pcm: Arc<OnceLock<Vec<i16>>> = Arc::default();
+    let sh = sh.clone();
+    open(move |rate| {
+        let (load, ff, path) = (pcm.clone(), sh.ff.clone(), sh.path.clone());
+        std::thread::spawn(move || load.set(decode_sound(&ff, &path, rate)));
+        let mut follow = Follow { at: 0, gain: 0.0 };
+        move |delay: Duration, frames: usize, out: &mut dyn FnMut(usize, f32, f32)| {
+            let target = {
+                let c = lock(&sh.clock);
+                c.since.map(|_| (c.at(Instant::now() + delay) * rate as f64) as i64)
+            };
+            let v = if MUTED.load(Ordering::Relaxed) { 0.0 } else { f32::from_bits(VOLUME.load(Ordering::Relaxed)) };
+            // squared: closer to how loudness is heard
+            follow.fill(pcm.get().map_or(&[], |p| p), rate as f64, target, v * v, frames, out);
+        }
+    })
+}
+
+/// Stream of the default sound card. make gets its rate and gives the source: it is called with the time until
+/// the first sample is heard, the number of frames and where to put them (frame, left, right)
+fn open<F>(make: impl FnOnce(u32) -> F) -> Option<cpal::Stream>
+where
+    F: FnMut(Duration, usize, &mut dyn FnMut(usize, f32, f32)) + Send + 'static,
+{
     let dev = cpal::default_host().default_output_device()?;
     let sup = dev.default_output_config().ok()?;
     let fmt = sup.sample_format();
     let cfg: cpal::StreamConfig = sup.into();
     let (ch, rate) = (cfg.channels as usize, cfg.sample_rate.0);
-    let pcm: Arc<OnceLock<Vec<i16>>> = Arc::default();
-    {
-        let (pcm, ff, path) = (pcm.clone(), sh.ff.clone(), sh.path.clone());
-        std::thread::spawn(move || pcm.set(decode_sound(&ff, &path, rate)));
-    }
-    let sh = sh.clone();
-    let mut follow = Follow { at: 0, gain: 0.0 };
+    let mut source = make(rate);
     let mut fill = move |info: &cpal::OutputCallbackInfo, frames: usize, out: &mut dyn FnMut(usize, f32, f32)| {
         let ts = info.timestamp();
         // what's written now is heard a little later
-        let delay = ts.playback.duration_since(&ts.callback).unwrap_or_default();
-        let target = {
-            let c = lock(&sh.clock);
-            c.since.map(|_| (c.at(Instant::now() + delay) * rate as f64) as i64)
-        };
-        let v = if MUTED.load(Ordering::Relaxed) { 0.0 } else { f32::from_bits(VOLUME.load(Ordering::Relaxed)) };
-        // squared: closer to how loudness is heard
-        follow.fill(pcm.get().map_or(&[], |p| p), rate as f64, target, v * v, frames, out);
+        source(ts.playback.duration_since(&ts.callback).unwrap_or_default(), frames, out);
     };
     let put = move |f: &mut [f32], l: f32, r: f32| {
         f.fill(0.0);
@@ -545,6 +556,93 @@ fn sound(sh: &Arc<Shared>) -> Option<cpal::Stream> {
     .ok()?;
     stream.play().ok()?;
     Some(stream)
+}
+
+/// Plays samples from memory (48 kHz stereo): a track on the Sound step or the listening preview
+pub struct Sound {
+    clock: Arc<Mutex<Clock>>,
+    secs: f64,
+    _stream: cpal::Stream,
+}
+
+impl Sound {
+    /// Starts at this second; None without a sound card
+    pub fn new(pcm: Arc<Vec<i16>>, from: f64) -> Option<Sound> {
+        const RATE: u32 = clipforge_core::music::RATE;
+        let secs = pcm.len() as f64 / (RATE * 2) as f64;
+        let clock = Arc::new(Mutex::new(Clock { pos: from.clamp(0.0, secs), since: Some(Instant::now()) }));
+        let c = clock.clone();
+        let stream = open(move |rate| {
+            let ready: Arc<OnceLock<Arc<Vec<i16>>>> = Arc::default();
+            if rate == RATE {
+                let _ = ready.set(pcm);
+            } else {
+                let ready = ready.clone();
+                std::thread::spawn(move || ready.set(Arc::new(resample(&pcm, RATE, rate))));
+            }
+            // CLIPFORGE_MUTE keeps tests quiet
+            let mute = std::env::var("CLIPFORGE_MUTE").is_ok();
+            let mut follow = Follow { at: (from * rate as f64) as i64, gain: 0.0 };
+            move |delay: Duration, frames: usize, out: &mut dyn FnMut(usize, f32, f32)| {
+                let target = {
+                    let c = lock(&c);
+                    c.since.map(|_| (c.at(Instant::now() + delay) * rate as f64) as i64)
+                };
+                let v = if mute { 0.0 } else { f32::from_bits(VOLUME.load(Ordering::Relaxed)) };
+                follow.fill(ready.get().map_or(&[], |p| p), rate as f64, target, v * v, frames, out);
+            }
+        })?;
+        Some(Sound { clock, secs, _stream: stream })
+    }
+
+    pub fn pos(&self) -> f64 {
+        lock(&self.clock).at(Instant::now()).min(self.secs)
+    }
+
+    pub fn secs(&self) -> f64 {
+        self.secs
+    }
+
+    pub fn playing(&self) -> bool {
+        let c = lock(&self.clock);
+        c.since.is_some() && c.at(Instant::now()) < self.secs
+    }
+
+    pub fn play(&self, on: bool) {
+        let mut c = lock(&self.clock);
+        let now = Instant::now();
+        let pos = c.at(now);
+        // at the end play starts over
+        *c = Clock { pos: if on && pos >= self.secs - 0.05 { 0.0 } else { pos.min(self.secs) }, since: on.then_some(now) };
+    }
+
+    pub fn seek(&self, at: f64) {
+        let mut c = lock(&self.clock);
+        c.pos = at.clamp(0.0, self.secs);
+        c.since = c.since.map(|_| Instant::now());
+    }
+}
+
+/// Stereo samples at another rate (cubic)
+fn resample(x: &[i16], from: u32, to: u32) -> Vec<i16> {
+    let n = x.len() / 2;
+    if n == 0 {
+        return Vec::new();
+    }
+    let step = from as f64 / to as f64;
+    let len = (n as f64 / step) as usize;
+    let mut out = Vec::with_capacity(len * 2);
+    for i in 0..len {
+        let p = i as f64 * step;
+        let (k, t) = (p as isize, p.fract() as f32);
+        for c in 0..2 {
+            let s = |d: isize| x[(k + d).clamp(0, n as isize - 1) as usize * 2 + c] as f32;
+            let (a, b, d, e) = (s(-1), s(0), s(1), s(2));
+            let v = b + 0.5 * t * (d - a + t * (2.0 * a - 5.0 * b + 4.0 * d - e + t * (3.0 * (b - d) + e - a)));
+            out.push(v.clamp(-32768.0, 32767.0) as i16);
+        }
+    }
+    out
 }
 
 // ---- picture ----

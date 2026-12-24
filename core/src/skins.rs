@@ -418,7 +418,56 @@ struct Painter {
     anim_base: Option<i32>,
     anim_inserted: Vec<(String, Vec<u8>)>,
     changed: u32,
+    // leave out the end of the match (see END_OF_MATCH), and the match phase before it
+    no_end: bool,
+    phase: Option<FieldValue>,
+    // the tick the match was over, and the one the player left the server after it
+    over: Option<u32>,
+    left: Option<u32>,
+    checked: u32,
+    // ticks the recording seeks back to from the end of their round (see drops_full_packet)
+    seeks: Vec<u32>,
 }
+
+/// What a copy of a demo is made with
+#[derive(Default)]
+pub struct Rewrite {
+    pub steamid: String,
+    /// picked clips, for the skins
+    pub ranges: Vec<(u32, u32)>,
+    /// None: the items stay as they are
+    pub plan: Option<Plan>,
+    /// leave out the end of match screen
+    pub no_end: bool,
+    /// where the recording seeks back to from the end of a round
+    pub seeks: Vec<u32>,
+}
+
+#[derive(Debug, Default)]
+pub struct Rewritten {
+    /// how many values changed
+    pub changed: u32,
+    /// the match's last kill, and when the player left after it (with no_end)
+    pub over: Option<u32>,
+    pub left: Option<u32>,
+}
+
+// Longer than any round with its freeze time (ticks)
+const ROUND_MAX: u32 = 64 * 180;
+// The game seeks from the nearest full snapshot before the target, they come once a minute. When that one is
+// inside the same round, the start of the round isn't replayed and "TERRORISTS WIN" stays on the screen.
+// Without the snapshots of that round the game starts from an earlier one and takes the banner off.
+fn drops_full_packet(seeks: &[u32], tick: u32) -> bool {
+    seeks.iter().any(|&s| tick <= s && s - tick < ROUND_MAX)
+}
+
+// On the tick of the match's last kill the game gets this message and the phase "match over", and at once
+// covers the picture with the score, the line-up of the team and the player cards. That screen stays
+// even after seeking back, so the victim POV replay of the last kill was recorded with it on top.
+const END_OF_MATCH: i32 = 375; // CS_UM_EndOfMatchAllPlayersData
+const RULES: &str = "CCSGameRulesProxy";
+const PHASE: &str = "m_pGameRules.m_gamePhase";
+const PHASE_OVER: u32 = 5;
 
 const ANIM_TABLE: &str = "AnimAssetData";
 // The knife skeleton row value is the same for all knives: bones weapon, weapon_offset, econ
@@ -474,6 +523,27 @@ impl DemoRewriter for Painter {
         // the writer records interests at registration, before the plan is set, so always all of them
     fn interests(&self) -> RewriteInterests {
         RewriteInterests::ENTITY_FIELDS | RewriteInterests::STRING_TABLE_ENTRIES | RewriteInterests::DEMO_STRING_TABLES
+            | RewriteInterests::PACKET_MESSAGE | RewriteInterests::DEMO_MESSAGE
+    }
+
+    fn rewrite_demo_message(&mut self, _: &Context, tick: u32, kind: EDemoCommands, _: &[u8]) -> Result<MessageRewrite, ParserError> {
+        let drop = kind == EDemoCommands::DemFullPacket && drops_full_packet(&self.seeks, tick);
+        Ok(if drop { MessageRewrite::Drop } else { MessageRewrite::Keep })
+    }
+
+    fn rewrite_packet_message(&mut self, ctx: &Context, tick: u32, kind: i32, _: &[u8]) -> Result<MessageRewrite, ParserError> {
+        if self.over.is_some() && self.left.is_none() && tick != self.checked {
+            self.checked = tick;
+            let here = ctx.entities().iter().any(|e| {
+                e.class().name() == "CCSPlayerController" && prop_u32(e, "m_iConnected") == Some(0)
+                    && matches!(e.get_property("m_steamID"), Ok(FieldValue::Unsigned64(id)) if *id == self.steamid)
+            });
+            if !here { self.left = Some(tick); }
+        }
+        if !self.no_end || kind != END_OF_MATCH { return Ok(MessageRewrite::Keep); }
+        self.over.get_or_insert(tick);
+        self.changed += 1;
+        Ok(MessageRewrite::Drop)
     }
 
     // AnimAssetData rows: on table creation remember the keys (and the knife row value),
@@ -531,11 +601,20 @@ impl DemoRewriter for Painter {
         // packet fields aren't parsed yet at this step, so filter by class only
     fn should_rewrite_entity(&mut self, _: &Context, _: EntityEvents, e: &Entity) -> bool {
         let c = e.class().name();
-        is_weapon(c) || c == "CCSPlayerPawn"
+        is_weapon(c) || c == "CCSPlayerPawn" || (self.no_end && c == RULES)
     }
         // fields of the current packet (item ID and controller included) are in the state by now
-    fn replace_entity_field(&mut self, ctx: &Context, _: EntityEvents, e: &Entity, name: &str, _v: &FieldValue) -> Option<FieldValue> {
+    fn replace_entity_field(&mut self, ctx: &Context, _: EntityEvents, e: &Entity, name: &str, v: &FieldValue) -> Option<FieldValue> {
         let class = e.class().name();
+        if class == RULES {
+            if name != PHASE { return None; }
+            if as_u32(v) != Some(PHASE_OVER) {
+                self.phase = Some(v.clone());
+                return None;
+            }
+            self.changed += self.phase.is_some() as u32;
+            return self.phase.clone();
+        }
         let out = if class == "CCSPlayerPawn" {
             let g = self.plan.gloves?;
             let rest = name.strip_prefix(GLOVE_ATTRS)?;
@@ -673,12 +752,13 @@ impl Painter {
     }
 }
 
-// Writes a copy of the demo with swapped skins; returns how many values changed
-pub fn rewrite_skins(input: String, output: String, steamid: String, ranges: Vec<(u32, u32)>, plan: Plan) -> Result<u32, String> {
+// Writes a copy of the demo with swapped skins and what the recording needs (see Rewrite)
+pub fn rewrite_demo(input: String, output: String, r: Rewrite) -> Result<Rewritten, String> {
+    let Rewrite { steamid, ranges, plan, no_end, seeks } = r;
     let steamid: u64 = steamid.parse().map_err(|_| t!("invalid steamid"))?;
     big_stack(move || {
     // pass 1: which weapon instances the player actually held in the clips
-        let scan = run_scan(&input, steamid, ranges)?;
+        let scan = if plan.is_some() { run_scan(&input, steamid, ranges)? } else { Scanner::default() };
         if let Some(dir) = std::path::Path::new(&output).parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
@@ -690,13 +770,15 @@ pub fn rewrite_skins(input: String, output: String, steamid: String, ranges: Vec
         {
             let mut p = p.borrow_mut();
             p.steamid = steamid;
-            p.plan = plan;
+            p.plan = plan.unwrap_or_default();
+            p.no_end = no_end;
+            p.seeks = seeks;
             p.weapon_ids = scan.weapon_ids;
             p.held_paints = scan.held_paints;
         }
         writer.run().map_err(|e| e.to_string())?;
-        let changed = p.borrow().changed;
-        Ok(changed)
+        let p = p.borrow();
+        Ok(Rewritten { changed: p.changed, over: p.over, left: p.left })
     })
 }
 
@@ -757,7 +839,7 @@ mod tests {
         let out_s = out.to_string_lossy().to_string();
         let finish = Finish { paint: 418, seed: 1, wear: 0.025 };
         let plan = Plan { knife: Some(KnifePlan { def: 508, finish: Some(finish) }), ..Default::default() };
-        let changed = rewrite_skins(DEMO.into(), out_s.clone(), PLAYER.to_string(), vec![(0, u32::MAX)], plan).unwrap();
+        let changed = rewrite_demo(DEMO.into(), out_s.clone(), Rewrite { steamid: PLAYER.to_string(), ranges: vec![(0, u32::MAX)], plan: Some(plan), ..Default::default() }).unwrap().changed;
         assert!(changed > 0);
 
         let (before, _, _) = big_stack(|| Ok(parse_knives(DEMO))).unwrap();
@@ -823,7 +905,7 @@ mod tests {
         let out_s = out.to_string_lossy().to_string();
         let finish = Finish { paint: 10048, seed: 1, wear: 0.1 };
         let plan = Plan { gloves: Some(GlovesPlan { def: 5030, finish }), ..Default::default() };
-        rewrite_skins(DEMO.into(), out_s.clone(), PLAYER.to_string(), vec![(0, u32::MAX)], plan).unwrap();
+        rewrite_demo(DEMO.into(), out_s.clone(), Rewrite { steamid: PLAYER.to_string(), ranges: vec![(0, u32::MAX)], plan: Some(plan), ..Default::default() }).unwrap();
         let seen = big_stack(move || {
             let mut parser = Parser::from_reader(BufReader::new(File::open(&out_s).unwrap())).unwrap();
             let g = parser.register_observer::<GloveCheck>();
@@ -885,7 +967,7 @@ mod tests {
             .map(|(d, p)| (d.to_string(), fin(p)))
             .collect();
         let plan = Plan { weapons, ..Default::default() };
-        rewrite_skins(DEMO.into(), out_s.clone(), PLAYER.to_string(), vec![(0, u32::MAX)], plan).unwrap();
+        rewrite_demo(DEMO.into(), out_s.clone(), Rewrite { steamid: PLAYER.to_string(), ranges: vec![(0, u32::MAX)], plan: Some(plan), ..Default::default() }).unwrap();
         let seen = big_stack(move || {
             let mut parser = Parser::from_reader(BufReader::new(File::open(&out_s).unwrap())).unwrap();
             let b = parser.register_observer::<BodyCheck>();
@@ -906,4 +988,52 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn snapshots_of_the_round_are_dropped() {
+        let d = |t| drops_full_packet(&[132560], t);
+        assert!(d(130561) && d(126721) && d(132560));
+        assert!(!d(119041) && !d(132561) && !d(134401));
+        assert!(!drops_full_packet(&[], 130561));
+    }
+
+    // The phases of a match in a demo
+    #[derive(Default)]
+    struct Ending { phases: Vec<u32> }
+    impl Observer for Ending {
+        fn interests(&self) -> Interests {
+            Interests::TICK_END | Interests::ENTITY_STATE
+        }
+        fn on_tick_end(&mut self, ctx: &Context) -> ObserverResult {
+            if let Some(p) = ctx.entities().iter().find(|e| e.class().name() == RULES).and_then(|e| prop_u32(e, PHASE)) {
+                if self.phases.last() != Some(&p) { self.phases.push(p); }
+            }
+            Ok(())
+        }
+    }
+
+    // CLIPFORGE_TEST_DEMO=<dem of a finished match>, CLIPFORGE_TEST_OUT=<copy to keep>
+    #[test]
+    #[ignore]
+    fn end_of_match_is_left_out() {
+        let (src, out) = (std::env::var("CLIPFORGE_TEST_DEMO").unwrap(), std::env::var("CLIPFORGE_TEST_OUT").unwrap());
+        let t = std::time::Instant::now();
+        let n = rewrite_demo(src.clone(), out.clone(), Rewrite {
+            steamid: std::env::var("CLIPFORGE_TEST_PLAYER").unwrap(), no_end: true,
+            seeks: std::env::var("CLIPFORGE_TEST_SEEK").unwrap().split(',').map(|x| x.parse().unwrap()).collect(),
+            ..Default::default()
+        }).unwrap();
+        println!("{n:?} in {:?}", t.elapsed());
+        let phases = |p: String| big_stack(move || {
+            let mut parser = Parser::from_reader(BufReader::new(File::open(&p).unwrap())).map_err(|e| e.to_string())?;
+            let o = parser.register_observer::<Ending>();
+            parser.run_to_end().map_err(|e| e.to_string())?;
+            let v = o.borrow().phases.clone();
+            Ok(v)
+        }).unwrap();
+        let (a, b) = (phases(src), phases(out));
+        println!("{a:?} -> {b:?}");
+        assert!(a.contains(&PHASE_OVER) && !b.contains(&PHASE_OVER));
+        assert_eq!(a[..a.len() - 1], b[..]);
+    }
 }

@@ -186,7 +186,8 @@ impl App {
                 self.demo.step = i.min(STEPS.len() - 1);
                 self.shown = self.now;
                 let top = iced::widget::operation::snap_to(crate::SCROLL_ID, iced::widget::scrollable::RelativeOffset::START);
-                return Task::batch([top, self.sk_sync()]);
+                self.mus.leave();
+                return Task::batch([top, self.sk_sync(), self.music_enter()]);
             }
             CMsg::Gpu(g) => {
                 self.gpu = Some(g);
@@ -307,13 +308,8 @@ impl App {
             }
             3 => on_list(&[(fx.cam_victim, t!("replay"))], t!("standard")),
             4 => {
-                let v = match c.voice.as_str() {
-                    "all" => t!("voices: all"),
-                    "team" => t!("voices: teammates"),
-                    "enemy" => t!("voices: enemies"),
-                    _ => "",
-                };
-                if v.is_empty() { t!("game audio").into() } else { v.into() }
+                let v = voice_sum(&c.voice);
+                c.music.as_ref().map_or(v.to_string(), |m| format!("♪ {} · {v}", m.title))
             }
             5 => match self.sk.total {
                 0 => t!("as in demo").into(),
@@ -690,7 +686,7 @@ impl App {
         self.card(t!("Camera"), self.step_sum(3), c, Length::Fill)
     }
 
-    /// Sound step: voice chat and the post-round reaction (music comes in a later pass)
+    /// Sound step: music, voice chat and the post-round reaction
     pub(crate) fn sound_step(&self) -> Element<'_, Msg> {
         let c = &self.clip;
         let voices = row(VOICE_MODES.iter().enumerate().map(|(i, (id, name))| self.pill(H::St(HV_VOICE + i as u32), clipforge_core::i18n::tr(name), c.voice == *id, Msg::Clip(CMsg::Voice(id))))).spacing(8);
@@ -708,14 +704,12 @@ impl App {
                 range_field(t!("Time at spawn, s"), c.tail_secs, clip::TAIL_SECS.0..=clip::TAIL_SECS.1, 1, |v| Msg::Clip(CMsg::Tail(v))),
             ),
         ];
-        let mut body = column![
+        let body = column![
             sub(t!("voice chat"), t!("Whose voices from the demo go into the clip audio: nobody, everyone, only your team or only the enemies.")),
             column![voices, self.under(H::Switch(250), c.voice != "none", tail)],
         ]
         .spacing(10);
-        body = body.push(sep());
-        body = body.push(soon_plate(t!("Music"), t!("A track over the clip, slow-mo on the beat and lyrics. Coming in one of the next updates.")));
-        self.card(t!("Sound"), self.step_sum(4), body, Length::Fill)
+        column![self.music_card(), self.card(t!("Voices"), voice_sum(&c.voice).into(), body, Length::Fill)].spacing(16).into()
     }
 
     fn num_field<'a>(&'a self, k: u8, label: &'a str, v: f64, a: f32) -> Element<'a, Msg> {
@@ -756,6 +750,15 @@ pub(crate) fn leak(s: String) -> &'static str {
     v
 }
 
+fn voice_sum(voice: &str) -> &'static str {
+    match voice {
+        "all" => t!("voices: all"),
+        "team" => t!("voices: teammates"),
+        "enemy" => t!("voices: enemies"),
+        _ => t!("game audio"),
+    }
+}
+
 fn blur_label(n: u32) -> &'static str {
     match n {
         3 => "3×",
@@ -768,45 +771,12 @@ fn fmt_num(v: f64) -> String {
     if v.fract() == 0.0 { format!("{v:.0}") } else { format!("{v}") }
 }
 
-/// "Soon" plate: a feature that comes later (can't be pressed)
-pub(crate) fn soon_plate<'a>(title: &'a str, hint: &'a str) -> Element<'a, Msg> {
-    let badge = container(text(t!("SOON")).font(MONO_B).size(10).color(col(ACC))).padding([2, 7]).style(|_| container::Style {
-        background: Some(Background::Color(ca(ACC, 0.12))),
-        border: Border { color: ca(ACC, 0.45), width: 1.0, radius: 6.0.into() },
-        ..Default::default()
-    });
-    container(
-        row![
-            container(text("♪").size(18).color(fade(col(DIM), 0.8))).center_x(36).center_y(36).style(|_| container::Style {
-                background: Some(Background::Color(white(0.035))),
-                border: Border { color: col(LINE_HI), width: 1.0, radius: 10.0.into() },
-                ..Default::default()
-            }),
-            column![
-                row![text(title).font(UI_M).size(14).color(fade(col(TEXT), 0.75)), badge].spacing(10).align_y(iced::Alignment::Center),
-                text(hint).size(12.5).color(fade(col(DIM), 0.85)),
-            ]
-            .spacing(4),
-        ]
-        .spacing(14)
-        .align_y(iced::Alignment::Center),
-    )
-    .padding([14, 16])
-    .width(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(white(0.015))),
-        border: Border { color: col(LINE), width: 1.0, radius: 12.0.into() },
-        ..Default::default()
-    })
-    .into()
-}
-
-fn sep<'a>() -> Element<'a, Msg> {
+pub(crate) fn sep<'a>() -> Element<'a, Msg> {
     container(Space::new()).width(Length::Fill).height(1).style(|_| crate::bg(col(LINE))).into()
 }
 
 /// Column subheading with a small hint under it
-fn sub<'a>(t: &'a str, hint: &'a str) -> Element<'a, Msg> {
+pub(crate) fn sub<'a>(t: &'a str, hint: &'a str) -> Element<'a, Msg> {
     column![text(t.to_uppercase()).font(MONO).size(10.5).color(col(DIM)), text(hint).size(12).color(fade(col(DIM), 0.75))].spacing(3).into()
 }
 

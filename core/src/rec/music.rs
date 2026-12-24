@@ -110,8 +110,12 @@ pub fn locate_hlae(current: String) -> Option<String> {
 // Title, artist and duration from ffmpeg output
 pub fn track_info(hlae: String, path: String) -> Result<TrackInfo, String> {
     let ff = crate::rec::ffmpeg::find(&hlae).ok_or(t!("ffmpeg not found"))?;
+    info_with(&ff, &path)
+}
+
+pub(crate) fn info_with(ff: &Path, path: &str) -> Result<TrackInfo, String> {
     let mut cmd = Command::new(ff);
-    cmd.args(["-hide_banner", "-i"]).arg(&path);
+    cmd.args(["-hide_banner", "-i"]).arg(path);
     crate::rec::render::no_window(&mut cmd);
     let out = cmd.output().map_err(|e| format!("ffmpeg: {e}"))?;
     let text = String::from_utf8_lossy(&out.stderr).to_string();
@@ -129,7 +133,7 @@ pub fn track_info(hlae: String, path: String) -> Result<TrackInfo, String> {
         }
     }
     if info.title.is_empty() {
-        info.title = clean_tag(&Path::new(&path).file_stem().map(|s| s.to_string_lossy().replace('_', " ")).unwrap_or_default());
+        info.title = clean_tag(&Path::new(path).file_stem().map(|s| s.to_string_lossy().replace('_', " ")).unwrap_or_default());
     }
     // without an artist tag the title is often "Artist - Song" (file name or the whole title tag):
     // split it, otherwise the lyrics search looks for a song with that long title and finds nothing

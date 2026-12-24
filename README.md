@@ -94,6 +94,7 @@ Seven steps from moments to the finished video: **Moments → Video → Effects 
 - Slow-mo around kills, kill flash in pink, white or gold, headshot zoom, damage numbers, x-ray outlines
 - The game HUD as in the demo, killfeed only, **as in game** (the real CS2 HUD from the player's eyes via an HLAE hook) or the FragLight HUD built from the demo
 - **Pixel world**: the clip turns into an old pixel-art game with sprite weapons, hearts for health, its own sounds and music. Inspired by [Terraria](https://store.steampowered.com/app/105600/Terraria/), the art and the sounds are my own. If you have Terraria installed, the app finds it and takes the real sounds and music from there; if it can't find the game, just show it the folder
+- **Music on the beat**: find any song by its name or use your own file, the kills land on beats and the heaviest one on the drop. Listen to it with the shots and synced lyrics before rendering
 - WASD, mouse and speed on screen, so counter-strafing shows
 - Graphics as in game, **Cinematic** (ReShade: shadows, bounce light, reflections, film color), **Max quality** (records at 2× and scales down) or **Potato** for meme clips
 - Victim POV replay after the clip, the next spawn with the team's reaction on voice
@@ -239,6 +240,8 @@ CS2 demos from FACEIT, Valve matchmaking and Premier, and SourceTV demos from co
 | [HLAE](https://github.com/advancedfx/advancedfx) | recording, camera paths, the in-game HUD |
 | [ffmpeg](https://ffmpeg.org) | putting the video together |
 | [Source 2 Viewer](https://github.com/ValveResourceFormat/ValveResourceFormat) | exporting maps, agents, weapons and icons from your CS2 |
+| [LRCLIB](https://lrclib.net) | song search and synced lyrics |
+| [yt-dlp](https://github.com/yt-dlp/yt-dlp) | the sound of a song from YouTube |
 | [Unreal Engine 5](https://www.unrealengine.com) | Bodycam |
 | [ReShade](https://reshade.me) | Cinematic and Max quality |
 | [CSGO-API](https://github.com/ByMykel/CSGO-API) | skin list and images |
@@ -252,7 +255,8 @@ CS2 demos from FACEIT, Valve matchmaking and Premier, and SourceTV demos from co
 - [x] 3D preview and the whole match in 3D
 - [x] Bodycam in Unreal Engine 5
 - [x] Native rewrite: Rust + iced + wgpu
-- [ ] Music in clips (back soon, on the beat)
+- [x] Music in clips, on the beat
+- [ ] Song lyrics drawn in the video
 - [ ] Kill tags in the video (WALLBANG, 1v3 CLUTCH)
 - [ ] Trim and export presets for TikTok and Discord
 

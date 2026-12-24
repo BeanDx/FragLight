@@ -16,6 +16,7 @@ pub mod gallery;
 pub mod gsi;
 pub mod legacy;
 pub mod lobby;
+pub mod music;
 pub mod faceit;
 pub mod friends;
 pub mod gamever;

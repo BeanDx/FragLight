@@ -136,6 +136,9 @@ pub struct ClipSettings {
         pub merge: Merge,
     pub cut_gaps: bool,
     pub tail_secs: u32,
+    /// track picked on the Sound step and its loudness, 0..1
+    pub music: Option<crate::music::Track>,
+    pub music_vol: f32,
 }
 
 impl Default for ClipSettings {
@@ -158,6 +161,8 @@ impl Default for ClipSettings {
             merge: Merge::default(),
             cut_gaps: true,
             tail_secs: 4,
+            music: None,
+            music_vol: 0.7,
         }
     }
 }

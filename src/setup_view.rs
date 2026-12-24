@@ -414,6 +414,7 @@ impl App {
                         let mut clip = self.clip.clone();
                         clip.fx = clipforge_core::clip::Fx { cam_victim: false, replay_mark: false, ..Default::default() };
                         clip.voice = "none".into();
+                        clip.music = None;
                         clip.fps = 60;
                         clip.blur = false;
                         clip.cut_gaps = false;
