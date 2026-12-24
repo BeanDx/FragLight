@@ -11,6 +11,7 @@ mod bodycam_view;
 mod demo_view;
 mod dossier;
 mod draw;
+mod edit_view;
 mod equal;
 mod gallery_view;
 mod history_view;
@@ -157,6 +158,7 @@ pub enum Msg {
     Clip(studio::CMsg),
     Music(music_view::MMsg),
     Px(pixel_view::PxMsg),
+    Ed(edit_view::EdMsg),
     Skin(skins_view::SkMsg),
     Render(render_view::RMsg),
     Hist(history_view::HMsg),
@@ -286,6 +288,7 @@ struct App {
     demo: demo_view::DemoUi,
     clip: clipforge_core::clip::ClipSettings,
     px: pixel_view::PxUi,
+    ed: edit_view::EdUi,
     mus: music_view::MusicUi,
     sk: skins_view::SkUi,
     rend: render_view::RenderUi,
@@ -345,6 +348,7 @@ impl App {
             demo: demo_view::DemoUi::default(),
             clip: clipforge_core::clip::ClipSettings::default(),
             px: pixel_view::PxUi::default(),
+            ed: edit_view::EdUi::default(),
             mus: music_view::MusicUi::default(),
             sk: skins_view::SkUi::default(),
             rend: render_view::RenderUi::default(),
@@ -477,7 +481,7 @@ impl App {
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         if !matches!(msg, Msg::Frame(_) | Msg::Sample(_) | Msg::ToastPoll | Msg::Gsi(_) | Msg::Lobby(_) | Msg::Refreshed(_) | Msg::Setup(setup_view::SuMsg::Poll) | Msg::Upd(update_view::UMsg::Poll) | Msg::Render(render_view::RMsg::Poll))
-            && !matches!(msg, Msg::Px(pixel_view::PxMsg::Tick(_) | pixel_view::PxMsg::Shot(..) | pixel_view::PxMsg::Move(_)) | Msg::Music(music_view::MMsg::Tick))
+            && !matches!(msg, Msg::Px(pixel_view::PxMsg::Tick(_) | pixel_view::PxMsg::Shot(..) | pixel_view::PxMsg::Move(_)) | Msg::Ed(edit_view::EdMsg::Tick(_) | edit_view::EdMsg::Shot(..) | edit_view::EdMsg::Move(_)) | Msg::Music(music_view::MMsg::Tick))
          {
             self.now = Instant::now();
             self.poke = self.now;
@@ -609,6 +613,7 @@ impl App {
             }
             Msg::Clip(m) => return self.clip_update(m),
             Msg::Px(m) => return self.px_update(m),
+            Msg::Ed(m) => return self.ed_update(m),
             Msg::Music(m) => return self.music_update(m),
             Msg::Skin(m) => return self.skin_update(m),
             Msg::Render(m) => {
@@ -758,6 +763,9 @@ impl App {
             subs.push(s);
         }
         if let Some(s) = self.px_sub() {
+            subs.push(s);
+        }
+        if let Some(s) = self.ed_sub() {
             subs.push(s);
         }
         if let Some(s) = self.music_sub() {

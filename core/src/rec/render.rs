@@ -41,7 +41,7 @@ pub struct Clip {
     // headshot kill ticks, for "zoom on headshot"
     #[serde(default)]
     pub hs_ticks: Vec<u32>,
-    // the player's gun shots, for the edit pack's shake
+    // the player's gun shots: a track is fitted to them
     #[serde(default)]
     pub shot_ticks: Vec<u32>,
     // the track fades in / out in this clip (in a multi-clip reel only the first/last)
@@ -74,6 +74,9 @@ pub struct Clip {
     // spliced right after the kill in slow motion
     #[serde(default)]
     pub inserts: Vec<Insert>,
+    // edit pack: the clip starts with a camera flight that ends in the player's head
+    #[serde(default)]
+    pub fly: Option<Fly>,
     // the tick the match was over, when it's inside the clip
     #[serde(default)]
     pub over: Option<u32>,
@@ -81,6 +84,9 @@ pub struct Clip {
     // be without them, and the factor (place_track)
     #[serde(skip)]
     pub speed: Vec<(f64, f64, f64)>,
+    // second of the track at the start of the finished clip (place_track)
+    #[serde(skip)]
+    pub song: f64,
 }
 
 #[derive(Deserialize, Clone)]
@@ -89,6 +95,14 @@ pub struct Insert {
     pub from: u32,
     pub to: u32,
     // HLAE camera path (crate::cinecam)
+    pub xml: String,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct Fly {
+    // from the start of the clip to this tick
+    pub to: u32,
+    // HLAE camera path (crate::flyin)
     pub xml: String,
 }
 
@@ -194,6 +208,9 @@ pub struct Job {
     // the picked track: fitted to the kills and put under the finished videos (place_track, add_track)
     #[serde(default)]
     track: Option<TrackJob>,
+    // when every word of its lyrics is sung: they get painted in the map (crate::mapwords)
+    #[serde(skip)]
+    words: Vec<crate::music::words::Word>,
     // "Rebuild without the game": take the last render's raw recording and apply effects again
     #[serde(default)]
     reuse_last: bool,
@@ -204,9 +221,11 @@ pub struct Job {
     flash_color: String,
     #[serde(default)]
     hs_zoom: bool,
-    // edit pack (edit_filter): grade with glow, shake on shots, punch-in and RGB split on kills, cinema bars
+    // edit pack (edit_filter): grade with glow, punch-in and RGB split on kills, cinema bars
     #[serde(default)]
     edit_fx: bool,
+    #[serde(default)]
+    edit_parts: EditParts,
     // in-game key that starts recording (bind name in CS2: f10, ins, home…)
     #[serde(default = "default_start_key")]
     start_key: String,
@@ -486,6 +505,9 @@ pub struct TrackJob {
     pub path: PathBuf,
     /// 0..1, the user's balance
     pub volume: f32,
+    /// synced lyrics for the edit pack: second and text
+    #[serde(default)]
+    pub lines: Vec<(f64, String)>,
 }
 
 // The sound of the track for every finished video, and where each clip is in it
@@ -495,6 +517,8 @@ struct Placed {
     clips: Vec<(usize, f64)>,
     // (sound file, clips in the video)
     videos: Vec<(PathBuf, usize)>,
+    // lyrics were asked for, but nobody sings under the clips
+    quiet: bool,
 }
 
 // The same fit as in "Listen with kills": bends the clips a little so that the kills land on beats and writes
@@ -504,8 +528,13 @@ fn place_track(j: &mut Job, ff: &Path, dir: &Path) -> Result<Placed, String> {
     let Some(t) = j.track.clone() else { return Ok(Placed::default()) };
     let pcm = load::decode(ff, &t.path).map_err(|e| e.text())?;
     let rhythm = load::rhythm(&t.path, &pcm);
+    if !t.lines.is_empty() {
+        let lines: Vec<crate::music::lyrics::Line> = t.lines.iter().map(|(at, text)| crate::music::lyrics::Line { at: *at, text: text.clone() }).collect();
+        j.words = crate::music::words::find(&t.path, &pcm, &rhythm, &lines);
+    }
     let mut out = Placed::default();
     let mut i = 0;
+    let mut heard = false;
     for (n, v) in videos(j).iter().enumerate() {
         let f = fit::fit(&rhythm, &v.timeline);
         let file = dir.join(format!("track_{n}.wav"));
@@ -517,12 +546,19 @@ fn place_track(j: &mut Job, ff: &Path, dir: &Path) -> Result<Placed, String> {
             let segs = clip_segs(j, &j.clips[i]);
             let (speed, end) = clip_speed(&f.speed, (from, len), at, &v.timeline.kills, &insert_windows(&segs, &j.clips[i]));
             j.clips[i].speed = speed;
+            j.clips[i].song = f.offset + at;
+            heard |= j.words.iter().any(|w| w.from < f.offset + end && w.to > f.offset + at);
             out.clips.push((n, at));
             // the next one starts under the end of this one in a reel, and right after it inside a moment
             at = end - starts.get(k + 1).map_or(0.0, |&next| (from + len - next).max(0.0));
             i += 1;
         }
         out.videos.push((file, starts.len()));
+    }
+    if !heard {
+        // nothing to write on the walls: no need to record the depth and the clean picture
+        out.quiet = !t.lines.is_empty();
+        j.words.clear();
     }
     Ok(out)
 }
@@ -740,19 +776,23 @@ fn hs_zoom_filter(kills: &[f64], w: u32, h: u32) -> Option<String> {
     ))
 }
 
+// What of the edit pack goes over the picture; the third-person insert comes with the clip itself
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default)]
+struct EditParts { hit: bool, bars: bool, color: bool }
+impl Default for EditParts {
+    fn default() -> Self { EditParts { hit: true, bars: true, color: true } }
+}
+
 // Edit pack, on the final timeline (seconds after slow-mo):
 // - grade: cold shadows, neutral highlights, lifted blacks, slightly muted color, strong sharpening and a
 //   soft glow from the bright parts (the warm look of the Cinematic preset gets pulled back to neutral);
-// - short sharp shake on every own shot (sprays shake all the way through) with a small upward kick;
 // - punch-in and RGB split on the given kills (the moment's last one): the camera jumps 14% closer
 //   in 0.06 s and eases back over ~0.7 s;
 // - cinema bars over the given windows (the third-person insert), sliding in and out.
-// Camera and bars move via sendcmd (dir/edit.cmd), one value set per output frame: sprays give hundreds
-// of shots and expressions over all of them would get too long. ffmpeg runs with dir as working directory.
-pub(crate) fn edit_filter(kills: &[f64], shots: &[f64], bars: &[(f64, f64)], fps: u32, dur: f64, w: u32, h: u32, dir: &Path) -> Option<String> {
+// Camera and bars move via sendcmd (dir/edit.cmd), one value set per output frame. ffmpeg runs with dir as working directory.
+pub(crate) fn edit_filter(kills: &[f64], bars: &[(f64, f64)], color: bool, fps: u32, dur: f64, w: u32, h: u32, dir: &Path) -> Option<String> {
     let (wf, hf) = (w as f64, h as f64);
-    let shake = |t: f64| shots.iter().filter(|&&s| t >= s && t < s + 0.3).map(|&s| (-(t - s) / 0.06).exp()).fold(0.0, f64::max);
-    let kick = |t: f64| shots.iter().filter(|&&s| t >= s && t < s + 0.15).map(|&s| (-(t - s) / 0.035).exp()).fold(0.0, f64::max);
     let punch = |t: f64| kills.iter().map(|&k| {
         if t >= k - 0.06 && t < k { let x = (t - k + 0.06) / 0.06; x * x * (3.0 - 2.0 * x) }
         else if t >= k && t < k + 1.0 { (-(t - k) / 0.22).exp() } else { 0.0 }
@@ -778,15 +818,10 @@ pub(crate) fn edit_filter(kills: &[f64], shots: &[f64], bars: &[(f64, f64)], fps
     loop {
         let t = f as f64 * step;
         if t > dur + step { break; }
-        let (sh, p) = (shake(t), punch(t));
-        let z = 1.0 + 0.025 * sh + 0.14 * p;
+        let z = 1.0 + 0.14 * punch(t);
         let sw = ((wf * z / 2.0).round() * 2.0) as u32;
         let shh = ((hf * z / 2.0).round() * 2.0) as u32;
-        let (mx, my) = ((sw - w) as f64 / 2.0, (shh - h) as f64 / 2.0);
-        // two sines with different periods: shake without a visible rhythm
-        let n = |a: f64, b: f64| ((t * a).sin() + 0.6 * (t * b + 1.3).sin()) / 1.6;
-        let x = (mx + wf * 0.01 * sh * n(97.0, 173.0)).clamp(0.0, 2.0 * mx).round() as i64;
-        let y = (my + hf * 0.01 * sh * n(83.0, 149.0) - hf * 0.012 * kick(t)).clamp(0.0, 2.0 * my).round() as i64;
+        let (x, y) = ((sw - w) as i64 / 2, (shh - h) as i64 / 2);
         let bh = (bar_h * bar(t)).round() as i64;
         let cur = (sw, shh, x, y, bh);
         if cur != prev {
@@ -805,12 +840,15 @@ pub(crate) fn edit_filter(kills: &[f64], shots: &[f64], bars: &[(f64, f64)], fps
     let shift = (hf / 150.0).round().max(2.0) as i64;
     let sharp = (hf / 1080.0 * 5.0).round().clamp(3.0, 9.0) as i64 | 1;
     let glitch = kills.iter().map(|k| format!("between(t,{:.3},{:.3})", k - 0.02, k + 0.14)).collect::<Vec<_>>().join("+");
-    let mut g = format!(
+    let grade = format!(
         "colorbalance=rs=-0.07:gs=-0.01:bs=0.07:rm=-0.04:gm=0.0:bm=0.03:rh=-0.02:gh=0.0:bh=0.01,\
          curves=all='0/0.035 0.25/0.245 0.75/0.77 1/1',eq=saturation=0.88:contrast=1.06,\
          format=gbrp,split[edb][edg];[edg]scale=iw/4:ih/4,curves=all='0/0 0.66/0 1/1',gblur=sigma={glow_sigma},scale={w}:{h}[edgl];\
-         [edb][edgl]blend=all_mode=screen:all_opacity=0.22,format=yuv420p,unsharp={sharp}:{sharp}:0.8:{sharp}:{sharp}:0,vignette=angle=PI/6,\
-         sendcmd=f=edit.cmd,scale@ed=w={w}:h={h}:flags=bicubic,crop@ed=w={w}:h={h}:x=0:y=0"
+         [edb][edgl]blend=all_mode=screen:all_opacity=0.22,format=yuv420p,unsharp={sharp}:{sharp}:0.8:{sharp}:{sharp}:0,vignette=angle=PI/6,"
+    );
+    let mut g = format!(
+        "{}sendcmd=f=edit.cmd,scale@ed=w={w}:h={h}:flags=bicubic,crop@ed=w={w}:h={h}:x=0:y=0",
+        if color { grade.as_str() } else { "" }
     );
     if !glitch.is_empty() {
         g += &format!(",rgbashift=rh=-{shift}:bh={shift}:enable='{glitch}'");
@@ -1122,7 +1160,9 @@ fn post_filter(j: &Job, cl: &Clip, has_audio: bool, rubberband: bool, hud: Optio
     // so bring back contrast and saturation. Before our own HUD so its colors stay intact
     if j.potato { head += &format!("[{cur}]{POTATO_GRADE}[vp];"); cur = "vp"; }
     if let Some(idx) = hud {
-        head += &format!("[{cur}][{idx}:v]overlay=0:0:format=auto[vh];");
+        // no panels while the camera flies outside the player's head
+        let on = cl.fly.as_ref().map_or(String::new(), |f| format!(":enable='gte(t,{:.3})'", at(f.to)));
+        head += &format!("[{cur}][{idx}:v]overlay=0:0:format=auto{on}[vh];");
         cur = "vh";
     }
     let mut chain: Vec<String> = Vec::new();
@@ -1353,6 +1393,14 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
         c += &crate::rec::ffmpeg::hlae_setting("cfgray", "-vf format=gray -c:v libx264 -preset veryfast -crf 16 -pix_fmt yuv420p {QUOTE}{AFX_STREAM_PATH}\\video.mp4{QUOTE}", exe.as_deref());
         c += "mirv_streams add viewModelMatte cfvm\nmirv_streams edit cfvm settings cfgray\n";
     }
+    // lyrics in the map need the picture without the interface, the depth and the camera
+    if !j.words.is_empty() {
+        let video = match j.gpu_encoder.as_deref() {
+            Some(enc) => codec_args(Some(enc), 18),
+            None => ["-c:v", "libx264", "-preset", "superfast", "-crf", "18", "-pix_fmt", "yuv420p"].map(String::from).to_vec(),
+        };
+        c += &crate::mapwords::streams(&|name, out| crate::rec::ffmpeg::hlae_setting(name, out, exe.as_deref()), &video);
+    }
     c += &format!("mirv_streams record fps {}\n", rec_fps);
     // HLAE writes raw take folders (video.mp4 + audio.wav) to a temp folder; only finished clips land in out
     c += &format!("mirv_streams record name \"{}\"\n", work.to_string_lossy().replace('\\', "/"));
@@ -1417,7 +1465,7 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
         let mut sky_on = if cl.night { format!("mirv_sky material \"{}\"\n", crate::rec::sky::SKY_MATERIAL) } else { String::new() };
         // HUD set explicitly at every clip start: CS2 remembers these settings between launches, and after
         // a clean intro (or a previous render in another mode) some demos lost their HUD
-        sky_on += &format!("cl_drawhud {}\ncl_draw_only_deathnotices {}\n", (!cl.clean) as u8, (j.hud == "killfeed" || j.hud == "match") as u8);
+        sky_on += &format!("cl_drawhud {}\ncl_draw_only_deathnotices {}\n", (!cl.clean && cl.fly.is_none()) as u8, (j.hud == "killfeed" || j.hud == "match") as u8);
         // the clip's own voice chat: set at clip start, and the replay mutes and restores exactly this one
         let voice = match cl.voice {
             Some((lo, hi)) => format!("tv_listen_voice_indices_h {hi}\ntv_listen_voice_indices {lo}\n"),
@@ -1464,6 +1512,20 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
             end += "demoui\n";
         }
         files.push((format!("cf_{}_e", i), end));
+        // the camera is on its path a bit before the recording: the game's exposure settles
+        if let Some(f) = &cl.fly {
+            let path = cfg_dir.join(format!("cf_{i}_fly.xml"));
+            files.push((format!("cf_{i}_fly.xml"), f.xml.clone()));
+            files.push((format!("cf_{i}_fly_on"), format!(
+                "{}spec_player {}\nsv_cheats 1\ncl_drawhud 0\nr_drawviewmodel 0\nspec_show_xray 0\nmirv_campath clear\nmirv_campath load \"{}\"\nmirv_campath enabled 1\n",
+                if j.hud == "game" { "mirv_pov false\n" } else { "" }, cl.slot, path.to_string_lossy().replace('\\', "/")
+            )));
+            files.push((format!("cf_{i}_fly_off"), format!(
+                "mirv_campath enabled 0\nmirv_campath clear\nr_drawviewmodel 1\n{}cl_drawhud {}\nspec_show_xray {}\n", if j.hud == "game" { "mirv_pov true\n" } else { "" }, (!cl.clean) as u8, j.xray as u8
+            )));
+            c += &format!("mirv_cmd addAtTick {} \"exec cf_{i}_fly_on\"\n", cl.start.saturating_sub(crate::flyin::EARLY as u32));
+            c += &format!("mirv_cmd addAtTick {} \"exec cf_{i}_fly_off\"\n", f.to);
+        }
         c += &format!("mirv_cmd addAtTick {} \"exec cf_{}_s\"\n", cl.start, i);
         // after the clip and replays comes the spawn reaction (if any), then the recording ends
         let after = if cl.tail.is_some() { format!("cf_{i}_tail") } else { fin.clone() };
@@ -1736,7 +1798,8 @@ fn no_video_msg(j: &Job, enc_err: Option<String>) -> String {
 
 fn settled(d: &Path, sizes: &mut HashMap<PathBuf, (u64, u32)>) -> bool {
     let size: u64 = ["video.mp4", "audio.wav"].iter()
-        .filter_map(|f| fs::metadata(d.join(f)).ok()).map(|m| m.len()).sum();
+        .map(|f| d.join(f)).chain([crate::mapwords::CLEAN, crate::mapwords::DEPTH].iter().filter_map(|s| stream_file(d, s)))
+        .filter_map(|f| fs::metadata(f).ok()).map(|m| m.len()).sum();
     let e = sizes.entry(d.to_path_buf()).or_insert((u64::MAX, 0));
     if size > 0 && size == e.0 { e.1 += 1 } else { *e = (size, 0) }
     e.1 >= 5
@@ -1818,9 +1881,37 @@ fn night_pre(j: &Job, ff: &Path, d: &Path) -> Option<PathBuf> {
     (cmd.status().map(|s| s.success()).unwrap_or(false) && out.exists()).then_some(out)
 }
 
+// Lyrics of the track painted in the map, before all effects. None when there's nothing to paint.
+fn words_pre(j: &Job, ff: &Path, d: &Path, cl: &Clip, on: &dyn Fn(f64)) -> Option<PathBuf> {
+    if j.words.is_empty() { return None; }
+    let (clean, depth) = (stream_file(d, crate::mapwords::CLEAN)?, stream_file(d, crate::mapwords::DEPTH)?);
+    let cam = fs::read_dir(d).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "cam"))?;
+    let at = |tick: u32| (tick as f64 - cl.start as f64) / TICKRATE;
+    // where the recording jumps: the end of the clip, every replay, the spawn reaction, every insert
+    let main_to = cl.end.saturating_sub(cl.start) as f64 / TICKRATE;
+    let (mut t, mut edges) = (main_to, vec![main_to]);
+    let parts = replays(cl).iter().map(|(a, b, _)| b.saturating_sub(*a) as f64 / TICKRATE).chain([tail_secs(cl)])
+        .chain(cl.inserts.iter().map(|i| (i.to.saturating_sub(i.from) + i.from.min(INSERT_LEAD)) as f64 / TICKRATE)).collect::<Vec<_>>();
+    for p in parts { t += p; edges.push(t); }
+    let kills: Vec<f64> = cl.kill_ticks.iter().map(|&k| at(k)).filter(|&k| k >= 0.0).collect();
+    let out = d.join("video_words.mp4");
+    let video = d.join("video.mp4");
+    let fps = if j.src_fps > 0 { j.src_fps } else { j.fps * rec_mult(j) } as f64;
+    crate::mapwords::compose(&crate::mapwords::Input {
+        ff, video: &video, clean: &clean, depth: &depth, cam: &cam, fps, w: j.width as usize, h: j.height as usize,
+        segs: &clip_segs(j, cl), edges: &edges, main_to, kills: &kills, fly: cl.fly.as_ref().map(|f| at(f.to)),
+        words: &j.words, song: cl.song, gpu: j.gpu_encoder.as_deref(),
+    }, &out, on, &|| CANCEL.load(Ordering::SeqCst))?;
+    Some(out)
+}
+
 fn finish_take(j: &Job, ff: &Path, d: &Path, clip: &Clip, dst: &Path, hud_dir: Option<&Path>, lyr_dir: Option<&Path>, on_progress: &dyn Fn(f64)) -> bool {
     let night = if clip.night { night_pre(j, ff, d) } else { None };
-    let (v, a) = (night.unwrap_or_else(|| d.join("video.mp4")), d.join("audio.wav"));
+    let words = if clip.night { None } else { words_pre(j, ff, d, clip, &|f| on_progress(f * 0.5)) };
+    // the words are half of the work
+    let share = if words.is_some() { 0.5 } else { 1.0 };
+    let made = words.clone();
+    let (v, a) = (night.or(words).unwrap_or_else(|| d.join("video.mp4")), d.join("audio.wav"));
     let has_audio = a.exists();
     let hud = hud_dir.map(|h| h.join("hud.ffconcat")).filter(|p| p.exists());
     let lyr = lyr_dir.map(|h| h.join("lyrics.ffconcat")).filter(|p| p.exists());
@@ -1887,10 +1978,13 @@ fn finish_take(j: &Job, ff: &Path, d: &Path, clip: &Clip, dst: &Path, hud_dir: O
         // punch-in and RGB split only on the moment's last kill; the bars frame the third-person insert
         // (or the last kill when there's no insert)
         let last = clip.kill_ticks.iter().max().map(|&k| on_final(&[k])).unwrap_or_default();
-        let shots = on_final(&clip.shot_ticks);
         let mut bars: Vec<(f64, f64)> = insert_windows(&segs, clip).iter().map(|&(a, b)| (a - 0.15, b + 0.1)).collect();
         if bars.is_empty() { bars = last.iter().map(|&k| (k - 0.45, k + 1.1)).collect(); }
-        if let Some(ef) = edit_filter(&last, &shots, &bars, j.fps, out_duration(j, clip), j.width, j.height, d) {
+        // the flight at the start has them too, they open when the camera is in the head
+        if let Some(f) = &clip.fly { bars.extend(on_final(&[f.to]).iter().map(|&t| (-1.0, t + 0.1))); }
+        let p = j.edit_parts;
+        let (last, bars) = (if p.hit { last } else { vec![] }, if p.bars { bars } else { vec![] });
+        if let Some(ef) = edit_filter(&last, &bars, p.color, j.fps, out_duration(j, clip), j.width, j.height, d) {
             filter += &format!(";{vout}{ef}[vedit]");
             vout = "[vedit]";
         }
@@ -1975,14 +2069,16 @@ fn finish_take(j: &Job, ff: &Path, d: &Path, clip: &Clip, dst: &Path, hud_dir: O
             use std::io::BufRead;
             for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
                 if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.trim().parse::<f64>().ok()) {
-                    on_progress((us / 1e6 / total).clamp(0.0, 1.0));
+                    on_progress(1.0 - share + share * (us / 1e6 / total).clamp(0.0, 1.0));
                 }
             }
         }
         child.wait().map(|s| s.success()).unwrap_or(false)
     };
     // If the GPU encoder fails, retry on the CPU: the clip matters more than speed
-    encode(j.gpu_encoder.as_deref()) || (j.gpu_encoder.is_some() && encode(None))
+    let ok = encode(j.gpu_encoder.as_deref()) || (j.gpu_encoder.is_some() && encode(None));
+    if let Some(m) = made { let _ = fs::remove_file(m); }
+    ok
 }
 
 pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> {
@@ -2022,6 +2118,9 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
     }
     let ff = crate::rec::ffmpeg::find(&job.hlae).unwrap_or_default();
     let placed = place_track(&mut job, &ff, &work)?;
+    if placed.quiet {
+        let _ = super::host::emit(&app, "render-warning", t!("Nobody sings in this part of the track, so the video comes without lyrics").to_string());
+    }
     let reuse = job.reuse_last;
     let out_dir = PathBuf::from(&job.out);
     let cache = out_dir.join(LAST_DIR);
@@ -2268,7 +2367,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                 had_no_video |= video_missing(d);
                 let clip = job.clips.get(i).cloned().unwrap_or_else(|| Clip {
                     account_id: 0, name: String::new(), round: 0, start: 0, end: 0, slot: 1,
-                    kill_ticks: vec![], hits: vec![], drops: vec![], music_start: None, cine: None, hs_ticks: vec![], shot_ticks: vec![], inserts: vec![], music_fade_in: None, music_fade_out: None, night: false, clean: false, demo: None, group: None, voice: None, tail: None, over: None, speed: vec![],
+                    kill_ticks: vec![], hits: vec![], drops: vec![], music_start: None, cine: None, hs_ticks: vec![], shot_ticks: vec![], inserts: vec![], fly: None, music_fade_in: None, music_fade_out: None, night: false, clean: false, demo: None, group: None, voice: None, tail: None, over: None, speed: vec![], song: 0.0,
                 });
                             // "2026-10-30 15-40-12 R05 3K.mp4" sorts by time like the other videos in the folder
                 let dst = match &job.parts_dir {
@@ -2591,6 +2690,23 @@ mod replay_voice_tests {
         assert!(end.contains("tv_listen_voice_indices_h 0\ntv_listen_voice_indices 1023\n"));
         // voice comes back before the next clip starts
         assert!(end.find("tv_listen_voice_indices 1023").unwrap() < end.find("demo_gototick").unwrap());
+    }
+
+    #[test]
+    fn edit_pack_parts_turn_off_on_their_own() {
+        let dir = std::env::temp_dir().join(format!("fraglight_edit_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let make = |kills: &[f64], bars: &[(f64, f64)], color| {
+            let f = edit_filter(kills, bars, color, 30, 2.0, 1280, 720, &dir).unwrap();
+            (f, fs::read_to_string(dir.join("edit.cmd")).unwrap())
+        };
+        let (f, cmd) = make(&[1.0], &[(0.5, 1.5)], true);
+        assert!(f.starts_with("colorbalance") && f.contains("rgbashift") && cmd.contains("scale@ed w 14") && cmd.contains("drawbox@bt y 0"), "{f}");
+        // nothing on: one line that leaves the picture as it is
+        let (f, cmd) = make(&[], &[], false);
+        assert!(f.starts_with("sendcmd") && !f.contains("rgbashift"), "{f}");
+        assert!(cmd.lines().count() == 1 && cmd.contains("scale@ed w 1280") && cmd.contains("drawbox@bt y -72"), "{cmd}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

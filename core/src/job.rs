@@ -174,6 +174,28 @@ fn account_id(steamid: &str) -> u64 {
     steamid.parse::<u64>().map_or(0, |v| v.saturating_sub(STEAM64_BASE))
 }
 
+/// Edit pack: every finished video starts with a camera flight, so its first clip starts early enough for one before
+/// the first kill. The path itself is made in start(), "start" is where the clip goes back to when there's none.
+fn room_for_flights(clips: &mut [Value], src: &[usize], merged: bool) {
+    use crate::flyin::{CALM, LEAST, TICKS};
+    for i in 0..clips.len() {
+        let same = i > 0 && !clips[i]["group"].is_null() && clips[i]["group"] == clips[i - 1]["group"];
+        if i > 0 && (merged || same) {
+            continue;
+        }
+        let Some(kill) = clips[i]["killTicks"].as_array().and_then(|k| k.iter().filter_map(Value::as_i64).min()) else { continue };
+        let start = clips[i]["start"].as_i64().unwrap_or(0);
+        // the recording of the clip before it has to be over by then
+        let free = if i > 0 && src[i] == src[i - 1] { clips[i - 1]["end"].as_i64().unwrap_or(0) + 192 } else { 256 };
+        let from = start.min((kill - CALM - TICKS).max(free));
+        let to = (from + TICKS).min(kill - CALM);
+        if to - from >= LEAST {
+            clips[i]["start"] = json!(from);
+            clips[i]["flyReq"] = json!({ "to": to, "start": start });
+        }
+    }
+}
+
     /// Job clips as render::Clip JSON plus the source index of each
 fn clips(inp: &Input) -> Result<(Vec<Value>, Vec<usize>), String> {
     let cs = &inp.clip;
@@ -237,7 +259,7 @@ fn clips(inp: &Input) -> Result<(Vec<Value>, Vec<usize>), String> {
                     }
                 }
                 // edit pack: the moment's last kill once more from a third-person camera (the shot is picked in start())
-                if cs.fx.edit_fx && pt.part + 1 == pt.parts {
+                if cs.fx.edit_fx && cs.fx.edit_side && pt.part + 1 == pt.parts {
                     let raw = if c.raw_ticks.is_empty() { &c.kill_ticks } else { &c.raw_ticks };
                     if let Some((k, &kill)) = raw.iter().enumerate().max_by_key(|p| *p.1) {
                         if let Some(v) = c.victims.get(k).filter(|v| !v.is_empty()) {
@@ -263,6 +285,9 @@ fn clips(inp: &Input) -> Result<(Vec<Value>, Vec<usize>), String> {
     }
     if out.is_empty() {
         return Err(t!("no clips selected").into());
+    }
+    if cs.fx.edit_fx && cs.fx.edit_fly {
+        room_for_flights(&mut out, &src, cs.merge.on);
     }
     Ok((out, src))
 }
@@ -371,6 +396,7 @@ impl Input {
             "stamp": stamp, "music": music, "reuseLast": false,
             "killFlash": fx.kill_flash, "flashColor": fx.flash_color, "hsZoom": fx.hs_zoom,
             "editFx": fx.edit_fx,
+            "editParts": { "hit": fx.edit_hit, "bars": fx.edit_bars, "color": fx.edit_color },
             "startKey": self.start_key,
             "stretch": cs.stretch && cs.aspect == "4:3",
             "merge": cs.merge.on, "keepParts": cs.merge.keep,
@@ -408,6 +434,8 @@ pub fn check(inp: &Input) -> Result<Vec<Issue>, String> {
     let ultra = inp.ultra();
     let rec_fps = cs.fps * cs.rec_mult();
     let mult = if cs.fx.cam_victim { 1.6 } else { 1.0 };
+    // lyrics in the map: the picture without the interface and the depth are recorded too
+    let mult = if cs.fx.edit_fx && cs.fx.edit_words && cs.music.is_some() { mult * 2.4 } else { mult };
     let len = |c: &Value| (c["end"].as_f64().unwrap_or(0.0) - c["start"].as_f64().unwrap_or(0.0)) / TICK;
     let secs: f64 = clips.iter().map(len).sum::<f64>() * mult;
     let max_clip = clips.iter().map(len).fold(0.0, f64::max) * mult;
@@ -470,7 +498,18 @@ pub fn start(inp: Input, sink: Sink, stage: &dyn Fn(String), stop: &AtomicBool) 
             let ff = crate::ffmpeg::find(&hlae).unwrap_or_default();
             let a = crate::music::load::audio(t, &ff, &|_| {}, stop)
                 .map_err(|e| t!("The track \"{name}\" isn't ready: {why} Or remove it in the Sound step.", name = t.title, why = e.text()))?;
-            json!({ "path": a.path, "volume": inp.clip.music_vol })
+            let mut lines: Vec<(f64, String)> = Vec::new();
+            if inp.clip.fx.edit_fx && inp.clip.fx.edit_words {
+                stage(t!("getting the lyrics...").into());
+                match crate::music::lyrics::find(t, a.secs, &|| !stop.load(Ordering::SeqCst)) {
+                    Ok(crate::music::lyrics::Found::Yes(l)) => lines = l.lines.into_iter().map(|l| (l.at, l.text)).collect(),
+                    _ => {
+                        stopped()?;
+                        let _ = crate::rec::host::emit(&sink, "render-warning", t!("There are no synced lyrics for \"{name}\", so the video comes without them", name = t.title));
+                    }
+                }
+            }
+            json!({ "path": a.path, "volume": inp.clip.music_vol, "lines": lines })
         }
     };
     stopped()?;
@@ -514,11 +553,37 @@ pub fn start(inp: Input, sink: Sink, stage: &dyn Fn(String), stop: &AtomicBool) 
         }
     }
 
+    let mut meshes: std::collections::HashMap<String, Option<crate::scene3d::MapMesh>> = std::collections::HashMap::new();
+    // the flight into the player's head; without a way for it the clip starts where it would without one
+    for i in (0..clips.len()).filter(|&i| clips[i]["flyReq"].is_object()).collect::<Vec<_>>() {
+        stopped()?;
+        stage(t!("camera flight...").into());
+        let so = &inp.sources[src[i]];
+        let (from, to) = (range(&clips[i])[0], clips[i]["flyReq"]["to"].as_i64().unwrap_or(0));
+        let path = (|| {
+            let map = crate::archive::demo_map(std::path::Path::new(&so.demo));
+            let mesh = meshes.entry(map.clone()).or_insert_with(|| {
+                let file = crate::scene3d::map_file(&inp.cs2, &map, &|st| stage(st.to_string())).ok()?;
+                crate::scene3d::load_map(&file).ok()
+            });
+            let data = crate::scene3d::players(&so.demo, (from - crate::flyin::TRAIL).max(0), to + 64, &so.player).ok()?;
+            let (lo, hi) = crate::flyin::bounds(&data, &so.player)?;
+            let area = crate::cinecam::Area::new(mesh.as_ref()?, lo, hi);
+            crate::flyin::plan(&data, &area, &so.player, from, to, inp.clip.fov as f64)
+        })();
+        match path {
+            Some((xml, start)) => {
+                clips[i]["start"] = json!(start);
+                clips[i]["fly"] = json!({ "to": to, "xml": xml });
+            }
+            None => clips[i]["start"] = clips[i]["flyReq"]["start"].clone(),
+        }
+    }
+
     // edit pack inserts: a camera next to the players at the last kill, checked against the map geometry.
     // Without the map (not exported yet and the export failed) or a fitting shot the clip just has no insert.
     let reqs: Vec<usize> = (0..clips.len()).filter(|&i| clips[i]["insertReq"].is_object()).collect();
     if !reqs.is_empty() {
-        let mut meshes: std::collections::HashMap<String, Option<crate::scene3d::MapMesh>> = std::collections::HashMap::new();
         for (n_ins, &i) in reqs.iter().enumerate() {
             stopped()?;
             stage(t!("third-person shots {i}/{n}...", i = n_ins + 1, n = reqs.len()));

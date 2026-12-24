@@ -187,14 +187,14 @@ fn resample(x: Vec<f32>, rate: f64) -> Vec<f32> {
 }
 
 /// In-place radix-2 FFT with the twiddles worked out once
-struct Fft {
+pub(super) struct Fft {
     n: usize,
     rev: Vec<usize>,
     tw: Vec<(f32, f32)>,
 }
 
 impl Fft {
-    fn new(n: usize) -> Fft {
+    pub(super) fn new(n: usize) -> Fft {
         let bits = n.trailing_zeros();
         let rev = (0..n).map(|i| i.reverse_bits() >> (usize::BITS - bits)).collect();
         let mut tw = Vec::with_capacity(n);
@@ -209,7 +209,7 @@ impl Fft {
         Fft { n, rev, tw }
     }
 
-    fn run(&self, re: &mut [f32], im: &mut [f32]) {
+    pub(super) fn run(&self, re: &mut [f32], im: &mut [f32]) {
         for i in 0..self.n {
             let j = self.rev[i];
             if i < j {

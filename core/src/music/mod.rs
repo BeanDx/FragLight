@@ -11,6 +11,7 @@ pub mod library;
 pub mod load;
 pub mod lyrics;
 pub mod mix;
+pub mod words;
 pub mod youtube;
 
 /// All sound of a video is 48 kHz stereo

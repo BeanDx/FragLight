@@ -13,14 +13,14 @@ const EYE: f64 = 64.0;
 const EYE_DUCK: f64 = 46.0;
 const CHEST: f64 = 46.0;
 
-type V3 = [f64; 3];
+pub(crate) type V3 = [f64; 3];
 
-fn sub(a: V3, b: V3) -> V3 { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
-fn add(a: V3, b: V3) -> V3 { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
-fn mul(a: V3, k: f64) -> V3 { [a[0] * k, a[1] * k, a[2] * k] }
-fn dot(a: V3, b: V3) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
-fn cross(a: V3, b: V3) -> V3 { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
-fn len(a: V3) -> f64 { dot(a, a).sqrt() }
+pub(crate) fn sub(a: V3, b: V3) -> V3 { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+pub(crate) fn add(a: V3, b: V3) -> V3 { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+pub(crate) fn mul(a: V3, k: f64) -> V3 { [a[0] * k, a[1] * k, a[2] * k] }
+pub(crate) fn dot(a: V3, b: V3) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+pub(crate) fn cross(a: V3, b: V3) -> V3 { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+pub(crate) fn len(a: V3) -> f64 { dot(a, a).sqrt() }
 
 /// Map triangles near the action only: ray tests then stay cheap
 pub struct Area {
@@ -28,6 +28,11 @@ pub struct Area {
 }
 
 impl Area {
+    #[cfg(test)]
+    pub(crate) fn empty() -> Area {
+        Area { tris: vec![] }
+    }
+
     pub fn new(mesh: &MapMesh, lo: V3, hi: V3) -> Area {
         let pos = |i: u32| -> V3 {
             let o = i as usize * 20;
@@ -77,7 +82,7 @@ impl Area {
     }
 
     /// The camera has room around it: no wall closer than r in any of the six directions
-    fn roomy(&self, c: V3, r: f64) -> bool {
+    pub(crate) fn roomy(&self, c: V3, r: f64) -> bool {
         [[r, 0.0, 0.0], [-r, 0.0, 0.0], [0.0, r, 0.0], [0.0, -r, 0.0], [0.0, 0.0, r], [0.0, 0.0, -r]]
             .iter()
             .all(|o| !self.blocked(c, add(c, *o)))

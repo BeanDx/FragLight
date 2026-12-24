@@ -22,8 +22,16 @@ pub struct Fx {
     pub kill_flash: bool,
     pub flash_color: String,
     pub hs_zoom: bool,
-    /// edit pack: shake on shots, punch-in and glitch on kills, cinema bars, color grade with glow
+    /// edit pack: punch-in and glitch on kills, cinema bars, color grade with glow
     pub edit_fx: bool,
+    /// and its parts: the last kill from the side, the hit on the kill, cinema bars, cold color
+    pub edit_side: bool,
+    pub edit_hit: bool,
+    pub edit_bars: bool,
+    pub edit_color: bool,
+    /// the flight into the player's head at the start, and the lyrics of the track in the map
+    pub edit_fly: bool,
+    pub edit_words: bool,
     pub rtx: bool,
     pub ultra: bool,
     pub potato: bool,
@@ -64,6 +72,12 @@ impl Default for Fx {
             flash_color: "pink".into(),
             hs_zoom: false,
             edit_fx: false,
+            edit_side: true,
+            edit_hit: true,
+            edit_bars: true,
+            edit_color: true,
+            edit_fly: true,
+            edit_words: true,
             rtx: false,
             ultra: false,
             potato: false,

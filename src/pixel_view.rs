@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 const SCENES: [(&str, &str); 3] = [("rifle", "Rifle"), ("pistol", "Pistol"), ("sword", "Sword")];
 const FPS: f32 = 15.0;
 const TICK: Duration = Duration::from_millis(33);
-const RADIUS: f32 = 14.0;
+pub(crate) const RADIUS: f32 = 14.0;
 /// sounds of the preview and the music tracks
 const RATE: u32 = 32_000;
 /// loudness of the preview next to the rest of the system
@@ -100,7 +100,7 @@ pub struct PxUi {
 }
 
 /// JPEG frames in a row: FF D8 … FF D9. Inside a frame FF is always followed by 00 or a restart marker
-fn split_frames(b: &[u8]) -> Vec<Range<usize>> {
+pub(crate) fn split_frames(b: &[u8]) -> Vec<Range<usize>> {
     let (mut out, mut start, mut i) = (Vec::new(), 0, 0);
     while i + 1 < b.len() {
         match (b[i], b[i + 1]) {
@@ -240,7 +240,7 @@ fn load(real: Option<&std::path::Path>) -> Option<Arc<Vec<Scene>>> {
     Some(Arc::new(out))
 }
 
-fn decode(jpg: &[u8]) -> Option<(Handle, Handle)> {
+pub(crate) fn decode(jpg: &[u8]) -> Option<(Handle, Handle)> {
     let img = image::load_from_memory_with_format(jpg, image::ImageFormat::Jpeg).ok()?.into_rgba8();
     let (w, h) = (img.width(), img.height() / 2);
     let mut top = img.into_raw();
@@ -277,9 +277,13 @@ fn find_and_load() -> Task<Msg> {
 }
 
 impl App {
+    pub(crate) fn look_shown(&self) -> bool {
+        self.tab == 1 && self.wz_step() == 2
+    }
+
     /// The preview runs only while it's on screen; in the background it just gets its first frame
     fn px_shown(&self) -> bool {
-        self.tab == 1 && self.wz_step() == 2 && !self.px.missing && (self.focused || self.px.shot.is_none())
+        self.look_shown() && !self.px.missing && (self.focused || self.px.shot.is_none())
     }
 
     pub(crate) fn px_sub(&self) -> Option<Subscription<Msg>> {
@@ -438,7 +442,7 @@ impl App {
         };
         let pic = Canvas::new(Pair { plain: plain.clone(), pixel: pixel.clone(), split: px.split }).width(Length::Fill).height(Length::Fill);
         let on = self.ease((2, H::Switch(SW_ON)), self.clip.fx.pixel, 0.4);
-        let marks = Canvas::new(Marks { split: px.split, on }).width(Length::Fill).height(Length::Fill);
+        let marks = Canvas::new(Marks { split: px.split, on, name: t!("pixel world"), heart: true, moved: |x| Msg::Px(x.map_or(PxMsg::Leave, PxMsg::Move)) }).width(Length::Fill).height(Length::Fill);
         let over = mouse_area(stack![pic, marks])
             .on_press(Msg::Px(PxMsg::On(!self.clip.fx.pixel)))
             .interaction(mouse::Interaction::Pointer);
@@ -481,22 +485,56 @@ impl App {
         stack![over, bar].into()
     }
 
-    /// The whole Pixel world card, first on the Effects step
-    pub(crate) fn pixel_card(&self) -> Element<'_, Msg> {
+    /// The two big looks side by side, first on the Effects step; what's inside the ones turned on goes under them
+    pub(crate) fn look_cards(&self) -> Element<'_, Msg> {
         let fx = &self.clip.fx;
-        let on = fx.pixel;
         let new = container(text(t!("NEW")).font(MONO_B).size(9.5).color(col(INK_DARK))).padding([2, 6]).style(|_| container::Style {
             background: Some(grad(1.0)),
             border: Border { radius: 4.0.into(), ..Default::default() },
             ..Default::default()
         });
-        let head = column![
-            row![text(t!("Pixel world")).font(crate::HEAD).size(20).color(Color::WHITE), new].spacing(10).align_y(iced::Alignment::Center),
-            text(t!("The clip turns into an old pixel-art game: weapons become sprites, health is drawn as hearts, shots and hits get their own sounds. Only in the recording, your CS2 stays as it is."))
-                .size(13)
-                .color(mix(col(DIM), col(TEXT), 0.35)),
-        ]
-        .spacing(8);
+        let pixel = self.look_card(
+            (!self.px.missing).then(|| self.px_preview()),
+            row![text(t!("Pixel world")).font(crate::HEAD).size(20).color(Color::WHITE), new].spacing(10).align_y(iced::Alignment::Center).into(),
+            t!("The clip turns into an old pixel-art game: weapons become sprites, health is drawn as hearts, shots and hits get their own sounds. Only in the recording, your CS2 stays as it is."),
+            self.switch(SW_ON, fx.pixel, t!("Record in the Pixel world"), t!("A click on the picture works too"), Msg::Px(PxMsg::On(!fx.pixel))),
+            self.ease((3, H::Switch(SW_ON)), fx.pixel, 0.4),
+        );
+        let cards = crate::equal::equal(vec![pixel, self.edit_card()], 16.0);
+        column![cards, self.px_parts(), self.edit_parts()].into()
+    }
+
+    /// A look: its preview, what it does and the switch
+    pub(crate) fn look_card<'a>(&self, preview: Option<Element<'a, Msg>>, title: Element<'a, Msg>, about: &'a str, switch: Element<'a, Msg>, glow: f32) -> Element<'a, Msg> {
+        let about = text(about).size(13).color(mix(col(DIM), col(TEXT), 0.35));
+        let pic: Element<Msg> = match preview {
+            Some(p) => crate::aspect::aspect(p, 16.0 / 9.0).into(),
+            None => Space::new().into(),
+        };
+        container(column![pic, column![title, switch, about].spacing(6).padding([0, 4])].spacing(16))
+            .padding(16)
+            .width(Length::Fill)
+            .style(move |_| {
+                let mut st = crate::card_style(1.0, 0.0);
+                st.border.color = mix(st.border.color, ca(ACC, 0.6), glow);
+                st.shadow = crate::sh(iced::Shadow { color: mix(Color::from_rgba(0.0, 0.0, 0.0, 0.25), ca(ACC, 0.28), glow), offset: iced::Vector::new(0.0, 14.0 * (1.0 - glow)), blur_radius: 34.0 });
+                st
+            })
+            .into()
+    }
+
+    /// What's inside a look: a panel under the cards, slides out once the look is on
+    pub(crate) fn look_parts<'a>(&self, sw: u8, on: bool, title: &'a str, body: impl Into<Element<'a, Msg>>) -> Element<'a, Msg> {
+        let p = self.ease((1, H::Switch(sw)), on, 0.3);
+        if p <= 0.0 {
+            return Space::new().into();
+        }
+        let panel = container(column![text(title).font(crate::UI_M).size(15).color(Color::WHITE), body.into()].spacing(8)).padding([16, 20]).width(Length::Fill).style(|_| crate::card_style(1.0, 0.0));
+        crate::reveal::reveal(container(panel).padding(iced::Padding { top: 16.0, ..iced::Padding::ZERO }), p).into()
+    }
+
+    fn px_parts(&self) -> Element<'_, Msg> {
+        let fx = &self.clip.fx;
         let sounds = if self.px.real {
             t!("Taken from your Terraria, and so is the music")
         } else {
@@ -507,6 +545,7 @@ impl App {
             self.pill(H::St(HV_TRACK + i as u32), name, fx.pixel_track == i as u32, Msg::Px(PxMsg::Track(i as u32)))
         }))
         .spacing(6);
+        let music = row![text(t!("Music")).font(crate::UI_M).size(14).color(col(TEXT)), space::horizontal(), tracks].spacing(12).align_y(iced::Alignment::Center).padding([6, 0]);
         let game = (self.px.looked && !self.px.real).then(|| {
             let note = if self.px.wrong { t!("No Terraria sounds in this folder") } else { t!("Have Terraria? The sounds will come from it") };
             let color = if self.px.wrong { col(crate::RED) } else { col(DIM) };
@@ -517,50 +556,21 @@ impl App {
             .spacing(12)
             .align_y(iced::Alignment::Center)
         });
-        let parts = column![
+        let left = column![
             part(0, fx.pixel_weapons, t!("Weapons"), t!("Every gun and knife becomes a sprite")),
             part(1, fx.pixel_hud, t!("Hearts and HUD"), t!("Framed radar, hearts, red edges on damage")),
-            part(2, fx.pixel_sounds, t!("Sounds"), sounds),
-            game,
-            row![text(t!("Music")).font(crate::UI_M).size(14).color(col(TEXT)), space::horizontal(), tracks].spacing(12).align_y(iced::Alignment::Center).padding(iced::Padding { top: 8.0, ..iced::Padding::ZERO }),
         ]
         .spacing(2);
-        let right = column![
-            head,
-            self.switch(SW_ON, on, t!("Record in the Pixel world"), t!("A click on the picture works too"), Msg::Px(PxMsg::On(!on))),
-            self.under(H::Switch(SW_ON), on, parts),
-        ]
-        .spacing(10);
-        let body: Element<Msg> = if self.px.missing {
-            right.into()
-        } else {
-            row![
-                container(crate::aspect::aspect(self.px_preview(), 16.0 / 9.0)).width(Length::FillPortion(17)),
-                container(right).width(Length::FillPortion(11)),
-            ]
-            .spacing(24)
-            .align_y(iced::Alignment::Center)
-            .into()
-        };
-        let glow = self.ease((3, H::Switch(SW_ON)), on, 0.4);
-        container(body)
-            .padding(18)
-            .width(Length::Fill)
-            .style(move |_| {
-                let mut st = crate::card_style(1.0, 0.0);
-                st.border.color = mix(st.border.color, ca(ACC, 0.6), glow);
-                st.shadow = crate::sh(iced::Shadow { color: mix(Color::from_rgba(0.0, 0.0, 0.0, 0.25), ca(ACC, 0.28), glow), offset: iced::Vector::new(0.0, 14.0 * (1.0 - glow)), blur_radius: 34.0 });
-                st
-            })
-            .into()
+        let right = column![part(2, fx.pixel_sounds, t!("Sounds"), sounds), game, music].spacing(2);
+        self.look_parts(SW_ON, fx.pixel, t!("Pixel world: what's in it"), crate::equal::equal(vec![left.into(), right.into()], 32.0))
     }
 }
 
-/// Left of the divider the usual game, right of it the pixel one
-struct Pair {
-    plain: Handle,
-    pixel: Handle,
-    split: f32,
+/// Left of the divider the usual game, right of it the changed one
+pub(crate) struct Pair {
+    pub plain: Handle,
+    pub pixel: Handle,
+    pub split: f32,
 }
 
 impl canvas::Program<Msg> for Pair {
@@ -588,10 +598,16 @@ impl canvas::Program<Msg> for Pair {
     }
 }
 
-/// Everything over the picture: the divider with a pixel heart, names of the halves, the frame
-struct Marks {
-    split: f32,
-    on: f32,
+/// Everything over the picture: the divider with a handle, names of the halves, the frame
+pub(crate) struct Marks {
+    pub split: f32,
+    pub on: f32,
+    /// name of the right half
+    pub name: &'static str,
+    /// a pixel heart on the handle, otherwise two arrows
+    pub heart: bool,
+    /// the cursor: 0..1 of the width, None once it has left
+    pub moved: fn(Option<f32>) -> Msg,
 }
 
 const HEART: [&str; 8] = [".kk...kk.", "krrk.krrk", "krwrkrrrk", "krrrrrrrk", ".krrrrrk.", "..krrrk..", "...krk...", "....k...."];
@@ -606,8 +622,8 @@ impl canvas::Program<Msg> for Marks {
         let at = cursor.position_in(b);
         let was = std::mem::replace(inside, at.is_some());
         match at {
-            Some(p) => Some(canvas::Action::publish(Msg::Px(PxMsg::Move((p.x / b.width).clamp(0.0, 1.0))))),
-            None if was => Some(canvas::Action::publish(Msg::Px(PxMsg::Leave))),
+            Some(p) => Some(canvas::Action::publish((self.moved)(Some((p.x / b.width).clamp(0.0, 1.0))))),
+            None if was => Some(canvas::Action::publish((self.moved)(None))),
             None => None,
         }
     }
@@ -624,8 +640,19 @@ impl canvas::Program<Msg> for Marks {
             let c = Point::new(x, h * 0.5);
             f.fill(&Path::circle(c, 19.0), Color::from_rgba8(14, 12, 22, 0.94 * a));
             f.stroke(&Path::circle(c, 19.0), Stroke::default().with_width(2.0).with_color(fade(Color::WHITE, a)));
+            if !self.heart {
+                for d in [-1.0, 1.0] {
+                    let tri = Path::new(|p| {
+                        p.move_to(Point::new(c.x + d * 11.0, c.y));
+                        p.line_to(Point::new(c.x + d * 4.0, c.y - 5.5));
+                        p.line_to(Point::new(c.x + d * 4.0, c.y + 5.5));
+                        p.close();
+                    });
+                    f.fill(&tri, fade(Color::WHITE, a));
+                }
+            }
             let px = 2.5;
-            for (j, line) in HEART.iter().enumerate() {
+            for (j, line) in HEART.iter().enumerate().take(if self.heart { HEART.len() } else { 0 }) {
                 for (i, ch) in line.bytes().enumerate() {
                     let color = match ch {
                         b'k' => 0x5a0f1a,
@@ -659,7 +686,7 @@ impl canvas::Program<Msg> for Marks {
             });
         };
         name(t!("usual CS2"), true);
-        name(t!("pixel world"), false);
+        name(self.name, false);
         let edge = Path::rounded_rectangle(Point::new(0.5, 0.5), Size::new(w - 1.0, h - 1.0), RADIUS.into());
         f.stroke(&edge, Stroke::default().with_width(1.0 + self.on).with_color(mix(white(0.14), ca(ACC, 0.9), self.on)));
         vec![f.into_geometry()]
@@ -747,57 +774,50 @@ mod tests {
         assert_eq!(wav_samples(&to_wav(&m)), m);
     }
 
-    /// A real mouse over the laid out card: every control sends its own message and nothing under it does
+    /// A real mouse over the laid out cards: every control is there and sends its own message
     #[test]
-    fn card_reacts_to_the_mouse() {
+    fn cards_react_to_the_mouse() {
         use iced::advanced::renderer::Headless;
         use iced_runtime::user_interface::{Cache, UserInterface};
         let mut app = App::new().0;
-        (app.clip.fx.pixel, app.clip.fx.pixel_weapons, app.clip.fx.pixel_hud, app.clip.fx.pixel_sounds) = (true, true, true, true);
+        let fx = &mut app.clip.fx;
+        *fx = clipforge_core::clip::Fx { pixel: true, edit_fx: true, ..Default::default() };
         let s = load(None).expect("res/pixel/preview");
         let (a, b) = decode(&s[0].data[s[0].frames[0].clone()]).unwrap();
         app.px.shot = Some((0, 0, a, b));
         app.px.scenes = Some(s);
-        let mut r = iced::futures::executor::block_on(<Renderer as Headless>::new(crate::UI, 14.0.into(), Some("tiny-skia"))).unwrap();
+        app.ed_first_frame();
         // Terraria wasn't found: the card offers to show its folder
         app.px.looked = true;
-        let mut ui = UserInterface::build(app.pixel_card(), Size::new(1110.0, 900.0), Cache::new(), &mut r);
-        let mut found = 0;
-        for y in (300..420).step_by(6) {
-            let at = Point::new(1050.0, y as f32);
-            let mut out = Vec::new();
-            for e in [mouse::Event::CursorMoved { position: at }, mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)] {
-                ui.update(&[iced::Event::Mouse(e)], mouse::Cursor::Available(at), &mut r, &mut iced::advanced::clipboard::Null, &mut out);
+        let mut r = iced::futures::executor::block_on(<Renderer as Headless>::new(crate::UI, 14.0.into(), Some("tiny-skia"))).unwrap();
+        let mut ui = UserInterface::build(app.look_cards(), Size::new(1260.0, 1400.0), Cache::new(), &mut r);
+        let mut seen = std::collections::BTreeMap::new();
+        for y in (6..1400).step_by(12) {
+            for x in (6..1260).step_by(14) {
+                let at = Point::new(x as f32, y as f32);
+                let left = mouse::Button::Left;
+                let mut out = Vec::new();
+                for e in [mouse::Event::CursorMoved { position: at }, mouse::Event::ButtonPressed(left), mouse::Event::ButtonReleased(left)] {
+                    ui.update(&[iced::Event::Mouse(e)], mouse::Cursor::Available(at), &mut r, &mut iced::advanced::clipboard::Null, &mut out);
+                }
+                let mut hits: Vec<String> = out.iter().filter_map(|m| if let Msg::Px(_) | Msg::Ed(_) = m { Some(format!("{m:?}")) } else { None }).collect();
+                hits.retain(|m| !m.contains("Move(") && !m.contains("Leave"));
+                // one click does one thing
+                assert!(hits.len() <= 1, "{hits:?} at {x},{y}");
+                for h in hits {
+                    *seen.entry(h).or_insert(0) += 1;
+                }
             }
-            found += out.iter().filter(|m| matches!(m, Msg::Px(PxMsg::FindGame))).count();
         }
-        assert!((3..8).contains(&found), "{found}");
-        drop(ui);
-        app.px.real = true;
-        let mut ui = UserInterface::build(app.pixel_card(), Size::new(1110.0, 900.0), Cache::new(), &mut r);
-        let mut click = |x: f32, y: f32| {
-            let at = Point::new(x, y);
-            let left = mouse::Button::Left;
-            let mut out = Vec::new();
-            for e in [mouse::Event::CursorMoved { position: at }, mouse::Event::ButtonPressed(left), mouse::Event::ButtonReleased(left)] {
-                ui.update(&[iced::Event::Mouse(e)], mouse::Cursor::Available(at), &mut r, &mut iced::advanced::clipboard::Null, &mut out);
-            }
-            out.iter().filter_map(|m| if let Msg::Px(m) = m { Some(format!("{m:?}")) } else { None }).collect::<Vec<_>>()
-        };
-        let picture = click(337.0, 120.0);
-        assert!(picture[0].starts_with("Move(0.5") && picture[1..] == ["On(false)"], "{picture:?}");
-        for (x, y, want) in [
-            (139.0, 349.0, "Scene(1)"),
-            (591.0, 353.0, "Sound"),
-            (1071.0, 139.0, "On(false)"),
-            (1071.0, 213.0, "Part(0, false)"),
-            (1071.0, 268.0, "Part(1, false)"),
-            (1071.0, 323.0, "Part(2, false)"),
-            (883.0, 375.0, "Track(0)"),
-            (1056.0, 375.0, "Track(2)"),
-        ] {
-            let got: Vec<_> = click(x, y).into_iter().filter(|m| !m.starts_with("Move") && m != "Leave").collect();
-            assert_eq!(got, [want], "at {x},{y}");
+        let want = [
+            "Px(On(false))", "Px(Scene(0))", "Px(Scene(1))", "Px(Scene(2))", "Px(Sound)", "Px(FindGame)",
+            "Px(Part(0, false))", "Px(Part(1, false))", "Px(Part(2, false))", "Px(Track(0))", "Px(Track(1))", "Px(Track(2))",
+            "Ed(On(false))", "Ed(Part(0, false))", "Ed(Part(1, false))", "Ed(Part(2, false))", "Ed(Part(3, false))",
+            "Ed(Part(4, false))", "Ed(Part(5, false))",
+        ];
+        for w in want {
+            assert!(seen.contains_key(w), "{w} in {seen:?}");
         }
+        assert_eq!(seen.len(), want.len(), "{seen:?}");
     }
 }
