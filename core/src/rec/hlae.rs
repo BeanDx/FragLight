@@ -8,6 +8,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use sha2::{Digest, Sha256};
+
 use crate::rec::ffmpeg::download;
 use crate::rec::render::no_window;
 
@@ -27,20 +29,29 @@ fn agent(redirects: u32) -> ureq::Agent {
         .into()
 }
 
-// tag and zip URL of the latest release: via the GitHub API, or if that's rate limited, via the
+struct Release {
+    tag: String,
+    url: String,
+    // SHA-256 of the zip as GitHub knows it; the API has it, the redirect doesn't
+    sha256: Option<String>,
+}
+
+// The latest release: via the GitHub API, or if that's rate limited, via the
 // releases/latest redirect to the tag (v2.192.10 -> hlae_2_192_10.zip)
-fn latest_release() -> Result<(String, String), String> {
+fn latest_release() -> Result<Release, String> {
     if let Ok(mut r) = agent(5).get("https://api.github.com/repos/advancedfx/advancedfx/releases/latest")
         .header("User-Agent", "clipforge").call()
     {
         if let Ok(text) = r.body_mut().read_to_string() {
             if let Ok(j) = serde_json::from_str::<serde_json::Value>(&text) {
                 let tag = j["tag_name"].as_str().unwrap_or_default().to_string();
-                let url = j["assets"].as_array().into_iter().flatten()
-                    .filter_map(|a| Some((a["name"].as_str()?, a["browser_download_url"].as_str()?)))
-                    .find(|(n, _)| n.to_lowercase().starts_with("hlae_") && n.to_lowercase().ends_with(".zip"))
-                    .map(|(_, u)| u.to_string());
-                if let (Some(u), false) = (url, tag.is_empty()) { return Ok((tag, u)); }
+                let zip = j["assets"].as_array().into_iter().flatten()
+                    .filter_map(|a| Some((a["name"].as_str()?.to_lowercase(), a["browser_download_url"].as_str()?, a["digest"].as_str())))
+                    .find(|(n, ..)| n.starts_with("hlae_") && n.ends_with(".zip"));
+                if let (Some((_, url, digest)), false) = (zip, tag.is_empty()) {
+                    let sha256 = digest.and_then(|d| d.strip_prefix("sha256:")).map(str::to_lowercase);
+                    return Ok(Release { tag, url: url.to_string(), sha256 });
+                }
             }
         }
     }
@@ -48,7 +59,13 @@ fn latest_release() -> Result<(String, String), String> {
     let loc = r.headers().get("location").and_then(|v| v.to_str().ok()).ok_or(t!("no HLAE release link"))?;
     let tag = loc.rsplit('/').next().ok_or(t!("no HLAE release tag"))?;
     let name = format!("hlae_{}.zip", tag.trim_start_matches('v').replace('.', "_"));
-    Ok((tag.to_string(), format!("https://github.com/advancedfx/advancedfx/releases/download/{tag}/{name}")))
+    Ok(Release { tag: tag.to_string(), url: format!("https://github.com/advancedfx/advancedfx/releases/download/{tag}/{name}"), sha256: None })
+}
+
+fn sha256(p: &Path) -> Result<String, String> {
+    let mut sha = Sha256::new();
+    std::io::copy(&mut fs::File::open(p).map_err(|e| e.to_string())?, &mut sha).map_err(|e| e.to_string())?;
+    Ok(sha.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn find_hlae(dir: &Path) -> Option<PathBuf> {
@@ -60,12 +77,17 @@ fn find_hlae(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn fetch(dir: &Path, tag: &str, url: &str, on: &dyn Fn(f64, f64)) -> Result<PathBuf, String> {
+fn fetch(dir: &Path, rel: &Release, on: &dyn Fn(f64, f64)) -> Result<PathBuf, String> {
     let tmp = dir.with_file_name("hlae_download");
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     let zip = tmp.join("hlae.zip");
-    download(url, &zip, on)?;
+    download(&rel.url, &zip, on)?;
+    // a broken or swapped download never replaces the copy that works
+    if let Some(want) = &rel.sha256 && sha256(&zip)? != *want {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(t!("the downloaded HLAE is damaged, try again").into());
+    }
     let unpack = tmp.join("unpack");
     fs::create_dir_all(&unpack).map_err(|e| e.to_string())?;
     // tar on Windows 10+ unpacks zip too
@@ -95,7 +117,7 @@ fn fetch(dir: &Path, tag: &str, url: &str, on: &dyn Fn(f64, f64)) -> Result<Path
     }
     let _ = fs::remove_dir_all(&old);
     let _ = fs::remove_dir_all(&tmp);
-    let _ = fs::write(dir.join(VERSION_FILE), tag);
+    let _ = fs::write(dir.join(VERSION_FILE), &rel.tag);
     Ok(dir.join("HLAE.exe"))
 }
 
@@ -112,15 +134,15 @@ pub fn ensure_hlae(app: super::host::Sink, current: String) -> Result<String, St
             if own.exists() { return Some(own.to_string_lossy().into_owned()); }
             crate::rec::music::locate_hlae(current.clone())
         };
-        let (tag, url) = match latest_release() {
+        let rel = match latest_release() {
             Ok(r) => r,
         Err(e) => return fallback().ok_or(t!("couldn't get the latest HLAE version: {e}", e)),
         };
-        if own.exists() && have.as_deref() == Some(tag.as_str()) {
+        if own.exists() && have.as_deref() == Some(rel.tag.as_str()) {
             return Ok(own.to_string_lossy().into_owned());
         }
         let on = |done: f64, total: f64| { let _ = super::host::emit(&app, "hlae-progress", (done, total)); };
-        match fetch(&dir, &tag, &url, &on) {
+        match fetch(&dir, &rel, &on) {
             Ok(p) => Ok(p.to_string_lossy().into_owned()),
             Err(e) => fallback().ok_or(e),
         }
@@ -141,11 +163,16 @@ mod tests {
         fs::create_dir_all(dir.join("ffmpeg").join("bin")).unwrap();
         fs::write(dir.join("ffmpeg").join("bin").join("ffmpeg.exe"), b"x").unwrap();
         fs::write(dir.join(VERSION_FILE), "v0.0.1").unwrap();
-        let (tag, url) = latest_release().unwrap();
-        let exe = fetch(&dir, &tag, &url, &|_, _| {}).unwrap();
+        let mut rel = latest_release().unwrap();
+        // a wrong hash leaves the old copy alone
+        let good = rel.sha256.replace("0".repeat(64)).expect("GitHub gave no hash");
+        assert!(fetch(&dir, &rel, &|_, _| {}).is_err());
+        assert_eq!(fs::read_to_string(dir.join(VERSION_FILE)).unwrap(), "v0.0.1");
+        rel.sha256 = Some(good);
+        let exe = fetch(&dir, &rel, &|_, _| {}).unwrap();
         assert!(exe.exists());
         assert!(dir.join("x64").join("AfxHookSource2.dll").exists());
-        assert_eq!(fs::read_to_string(dir.join(VERSION_FILE)).unwrap(), tag);
+        assert_eq!(fs::read_to_string(dir.join(VERSION_FILE)).unwrap(), rel.tag);
         assert!(dir.join("ffmpeg").join("bin").join("ffmpeg.exe").exists());
         assert!(!root.join("hlae_old").exists());
         let _ = fs::remove_dir_all(&root);

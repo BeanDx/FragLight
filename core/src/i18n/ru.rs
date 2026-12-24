@@ -282,6 +282,7 @@ pub static RU: &[(&str, &str)] = &[
     ("could not start Source 2 Viewer: {e}", "не удалось запустить Source 2 Viewer: {e}"),
     ("Could not tell which map the demo is on", "Не удалось узнать карту демки"),
     ("could not unpack ffmpeg", "не удалось распаковать ffmpeg"),
+    ("the downloaded HLAE is damaged, try again", "HLAE скачался с ошибкой, попробуй ещё раз"),
     ("could not unpack HLAE", "не удалось распаковать HLAE"),
     ("could not unpack Source 2 Viewer", "не удалось распаковать Source 2 Viewer"),
     ("couldn't assemble the clips, the raw recording is still in {dir}", "не удалось собрать клипы, сырая запись осталась в {dir}"),

@@ -1456,8 +1456,8 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
         (ARM.into(), format!("bind {} \"exec clipforge_run\"\n", j.start_key)),
         (ARM_BUSY.into(), "echo \"FragLight: recording has already started\"\n".into()),
     ];
-        // each clip's schedule separately: a victim POV replay clears the schedule (mirv_cmd clear) so
-        // seeking back doesn't rerun the clip's commands, and then restores the remaining clips
+        // each clip's schedule separately, and the game only ever has the current clip's one: moments of two
+        // players in one round overlap, and another clip's start or end would fire in the middle of this recording
     let mut sched: Vec<String> = Vec::new();
     let mut marks: HashSet<u32> = HashSet::new();
     for (i, cl) in j.clips.iter().enumerate() {
@@ -1495,9 +1495,9 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
         if mute_reps { end += &voice; }
         if cl.over.is_some() { end += "cl_demo_predict 1\n"; }
         let last_in_demo = group_end(i) == i + 1;
-        if leaves_clip(cl) && !last_in_demo {
-        // after a replay, restore the schedule of the remaining clips
-            end += &format!("exec cf_{i}_rest\n");
+        if !last_in_demo {
+        // this clip's schedule is done, the next clip gets its own
+            end += &format!("mirv_cmd clear\nexec cf_{i}_next\n");
         }
         if let Some(nx) = j.clips.get(i + 1) {
             if last_in_demo {
@@ -1610,10 +1610,10 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
         }
         sched.push(c);
     }
-        // for every clip, the schedule of all following ones (restored after a replay)
     for i in 0..sched.len() {
-        if leaves_clip(&j.clips[i]) && group_end(i) > i + 1 {
-            files.push((format!("cf_{i}_rest"), sched[i + 1..group_end(i)].concat()));
+        // the schedule of the next clip in the same demo, set at the end of this one
+        if group_end(i) > i + 1 {
+            files.push((format!("cf_{i}_next"), sched[i + 1].clone()));
         }
             // the first clip of the next demo: its schedule and, once the demo starts playing, settings and
             // a seek to the clip (right after playdemo there's nothing to seek yet)
@@ -1621,11 +1621,11 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
             let mut go = per_demo.clone();
             if j.clips[i].start > 200 { go += &format!("demo_gototick {}\n", j.clips[i].start - 64); }
             files.push((format!("cf_{i}_go"), go));
-            files.push((format!("cf_{i}_load"), format!("{}mirv_cmd addAtTick 96 \"exec cf_{i}_go\"\n", sched[i..group_end(i)].concat())));
+            files.push((format!("cf_{i}_load"), format!("{}mirv_cmd addAtTick 96 \"exec cf_{i}_go\"\n", sched[i])));
         }
     }
-    // first the first demo's schedule, then the seek to the first clip
-    if n > 0 { c += &sched[..group_end(0)].concat(); }
+    // first the first clip's schedule, then the seek to it
+    if let Some(first) = sched.first() { c += first; }
     if let Some(f) = j.clips.first() {
         c += &format!("demo_gototick {}\n", f.start.saturating_sub(64));
     }
@@ -1657,12 +1657,6 @@ fn replay_secs(cl: &Clip) -> f64 {
 // post-round reaction, seconds (recorded after the replays)
 fn tail_secs(cl: &Clip) -> f64 {
     cl.tail.as_ref().map_or(0.0, |t| t.to.saturating_sub(t.from) as f64 / TICKRATE)
-}
-
-// the clip leaves its own timeline (a replay or reaction seeks the demo and clears the schedule),
-// so after it the schedule of the demo's remaining clips is restored (cf_<i>_rest)
-fn leaves_clip(cl: &Clip) -> bool {
-    !replays(cl).is_empty() || cl.tail.is_some() || !cl.inserts.is_empty()
 }
 
 // Only HLAE take folders: the hud_N folders with HUD frames next to them aren't clips
@@ -2693,6 +2687,28 @@ mod replay_voice_tests {
     }
 
     #[test]
+    fn overlapping_clips_stay_out_of_each_other() {
+        // two players of one round: the second moment starts and ends inside the first one
+        let mut j = job(false);
+        j.clips.push(j.clips[1].clone());
+        j.clips.iter_mut().for_each(|c| c.cine = None);
+        (j.clips[1].start, j.clips[1].end, j.clips[1].slot) = (1200, 1900, 5);
+        let (_, run, files) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
+        assert!(run.contains("addAtTick 1000 \"exec cf_0_s\"") && !run.contains("cf_1_") && !run.contains("cf_2_"));
+        assert!(file(&files, "cf_0_e").ends_with("mirv_cmd clear\nexec cf_0_next\ndemo_gototick 1136\n"));
+        let next = file(&files, "cf_0_next");
+        assert!(next.contains("addAtTick 1200 \"exec cf_1_s\"") && next.contains("addAtTick 1900 \"exec cf_1_e\""));
+        assert!(!next.contains("cf_0_") && !next.contains("cf_2_"));
+        assert!(file(&files, "cf_1_next").contains("cf_2_s"));
+        // another demo: only its first clip is set up with it
+        j.clips[1].demo = Some("y.dem".into());
+        j.clips[2].demo = Some("y.dem".into());
+        let (_, _, files) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
+        let load = file(&files, "cf_1_load");
+        assert!(load.contains("cf_1_s") && !load.contains("cf_2_") && files.iter().all(|f| f.0 != "cf_0_next"));
+    }
+
+    #[test]
     fn edit_pack_parts_turn_off_on_their_own() {
         let dir = std::env::temp_dir().join(format!("fraglight_edit_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -2784,8 +2800,8 @@ mod replay_voice_tests {
         assert!(t.contains("mirv_cmd addAtTick 2756 \"exec cf_0_tail_off\"\n"));
         assert!(t.ends_with("spec_player 2\ndemo_gototick 2500\n"));
         assert!(file(&files, "cf_0_tail_off").ends_with("exec cf_0_e\n"));
-        // the second clip's schedule gets restored
-        assert!(file(&files, "cf_0_e").contains("exec cf_0_rest\n"));
+        // the second clip gets its schedule
+        assert!(file(&files, "cf_0_e").contains("mirv_cmd clear\nexec cf_0_next\n"));
         assert!((tail_secs(&j.clips[0]) - 4.0).abs() < 1e-9);
     }
 
@@ -2797,7 +2813,7 @@ mod replay_voice_tests {
         let (_, c, files) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
         assert!(c.contains("mirv_cmd addAtTick 2000 \"exec cf_0_tail\"\n"));
         assert!(!file(&files, "cf_0_tail").contains("tail_on"));
-        assert!(file(&files, "cf_0_e").contains("exec cf_0_rest\n"));
+        assert!(file(&files, "cf_0_e").contains("mirv_cmd clear\nexec cf_0_next\n"));
     }
 
     #[test]
