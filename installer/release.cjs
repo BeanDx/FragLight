@@ -46,7 +46,9 @@ run("cargo", ["build", "--release"], { cwd: APP });
 const exe = path.join(BUILD, "release", "clipforge-native.exe");
 if (!fs.existsSync(exe)) fail(`no ${exe}`);
 
-// 2. staging: the exe and the resources it looks for next to itself
+// 2. staging: the exe and the resources it looks for next to itself.
+// The scripts for the demos are collected anew every time: an old folder would miss the new ones
+run(process.execPath, [path.join(ROOT, "scripts", "bundle-parser.cjs")], { cwd: ROOT });
 const stage = path.join(OUTDIR, "stage");
 fs.rmSync(stage, { recursive: true, force: true });
 fs.mkdirSync(stage, { recursive: true });
@@ -57,6 +59,7 @@ for (const [from, to] of [
   [path.join(ROOT, "res", "pixel"), "pixel"],
   [path.join(ROOT, "res", "pov"), "pov"],
   [path.join(ROOT, "ue", "CS2Cine"), path.join("ue", "CS2Cine")],
+  [path.join(ROOT, "csgo"), "csgo"],
 ]) {
   if (!fs.existsSync(from)) fail(`no resource folder ${from}`);
   fs.cpSync(from, path.join(stage, to), { recursive: true });

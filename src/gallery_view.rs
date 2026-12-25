@@ -619,7 +619,7 @@ impl App {
                 play_disc(54.0, 0.6),
                 text(t!("Your highlights will show up here")).font(UI_M).size(17).color(Color::WHITE),
                 text(sub).size(13.5).color(col(DIM)).align_x(iced::Alignment::Center),
-                self.chip_btn(H::Gl(HV_MORE), t!("Go to Demo"), Msg::Tab(1)),
+                self.chip_btn(H::Gl(HV_MORE), t!("Go to Demo"), Msg::Tab(crate::tab::DEMO)),
             ]
             .spacing(12)
             .align_x(iced::Alignment::Center),

@@ -278,7 +278,7 @@ fn find_and_load() -> Task<Msg> {
 
 impl App {
     pub(crate) fn look_shown(&self) -> bool {
-        self.tab == 1 && self.wz_step() == 2
+        self.tab == crate::tab::DEMO && self.wz_step() == 2
     }
 
     /// The preview runs only while it's on screen; in the background it just gets its first frame

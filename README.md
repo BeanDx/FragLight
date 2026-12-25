@@ -95,6 +95,7 @@ Seven steps from moments to the finished video: **Moments → Video → Effects 
 - The game HUD as in the demo, killfeed only, **as in game** (the real CS2 HUD from the player's eyes via an HLAE hook) or the FragLight HUD built from the demo
 - **Pixel world**: the clip turns into an old pixel-art game with sprite weapons, hearts for health, its own sounds and music. Inspired by [Terraria](https://store.steampowered.com/app/105600/Terraria/), the art and the sounds are my own. If you have Terraria installed, the app finds it and takes the real sounds and music from there; if it can't find the game, just show it the folder
 - **Music on the beat**: find any song by its name or use your own file, the kills land on beats and the heaviest one on the drop. Listen to it with the shots and synced lyrics before rendering
+- **Edit**: a camera flight into your head, song lyrics on the walls of the map, the last kill once more from the side, cinema bars and cold color
 - WASD, mouse and speed on screen, so counter-strafing shows
 - Graphics as in game, **Cinematic** (ReShade: shadows, bounce light, reflections, film color), **Max quality** (records at 2× and scales down) or **Potato** for meme clips
 - Victim POV replay after the clip, the next spawn with the team's reaction on voice
@@ -103,6 +104,10 @@ Seven steps from moments to the finished video: **Moments → Video → Effects 
 - Skins: weapons, knife, gloves. It writes a modified copy of the demo and records from that, your inventory and game files aren't touched
 
 <p align="center"><img src="docs/screenshots/native-effects-en.webp" alt="Effects step" width="100%"></p>
+
+### 🕹️ CS2 into CS:GO
+
+The clip starts in CS2 and turns into **CS:GO** on the way: walls, floor, HUD and the gun come apart piece by piece, and the old game is built in their place. The second part is recorded in the real CS:GO, where bots replay the same moment on a local server, with the same view, shots, kills and skins. Five transitions, switches on the kills you choose, split screen, several moments in one clip and music on the beat. Dust2, Mirage, Nuke, Ancient, Anubis and Vertigo fit best.
 
 ### 📹 Bodycam
 
@@ -157,7 +162,7 @@ demoparser2 reads kills, damage, positions and rounds out of the demo. For 3D, S
 - [Counter-Strike 2](https://store.steampowered.com/app/730) from Steam
 - That's it. HLAE and ffmpeg are downloaded by the setup wizard if you don't have them
 
-ReShade (~10 MB) and Source 2 Viewer CLI (~53 MB) get downloaded the first time you use the features that need them. Bodycam needs Unreal Engine 5.8 and a decent GPU.
+ReShade (~10 MB) and Source 2 Viewer CLI (~53 MB) get downloaded the first time you use the features that need them. Bodycam needs Unreal Engine 5.8 and a decent GPU. The CS:GO tab needs CS:GO, a separate free app in Steam (~32 GB); Metamod and SourceMod (~70 MB) are added to it with one button.
 
 ## Getting started
 
@@ -243,6 +248,7 @@ CS2 demos from FACEIT, Valve matchmaking and Premier, and SourceTV demos from co
 | [LRCLIB](https://lrclib.net) | song search and synced lyrics |
 | [yt-dlp](https://github.com/yt-dlp/yt-dlp) | the sound of a song from YouTube |
 | [Unreal Engine 5](https://www.unrealengine.com) | Bodycam |
+| [SourceMod](https://www.sourcemod.net) and [Metamod](https://www.metamodsource.net) | replaying a moment in CS:GO |
 | [ReShade](https://reshade.me) | Cinematic and Max quality |
 | [CSGO-API](https://github.com/ByMykel/CSGO-API) | skin list and images |
 | [FACEIT Data API](https://developers.faceit.com) | levels, Elo and the FACEIT tab |
@@ -256,7 +262,8 @@ CS2 demos from FACEIT, Valve matchmaking and Premier, and SourceTV demos from co
 - [x] Bodycam in Unreal Engine 5
 - [x] Native rewrite: Rust + iced + wgpu
 - [x] Music in clips, on the beat
-- [ ] Song lyrics drawn in the video
+- [x] Song lyrics drawn in the video
+- [x] CS2 into CS:GO in one clip
 - [ ] Kill tags in the video (WALLBANG, 1v3 CLUTCH)
 - [ ] Trim and export presets for TikTok and Discord
 
@@ -264,6 +271,6 @@ I make FragLight on my own. Found a bug or want something added? Open an [issue]
 
 ## License
 
-[MIT](LICENSE) © BeanDx
+[MIT](LICENSE) © BeanDx. The CS:GO plugin in `csgo/` is under [GPL-3.0](csgo/LICENSE), like SourceMod.
 
 <sub>Not affiliated with Valve or FACEIT. Counter-Strike is a trademark of Valve Corporation.</sub>

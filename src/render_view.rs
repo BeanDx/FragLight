@@ -315,7 +315,7 @@ impl App {
                 line = line.push(
                     row![
                         self.ghost_btn(H::Rn(HV_FOLDER), t!("Open folder").into(), Msg::Render(RMsg::Folder)),
-                        self.ghost_btn(H::Rn(HV_GALLERY), t!("To highlights").into(), Msg::Tab(4)),
+                        self.ghost_btn(H::Rn(HV_GALLERY), t!("To highlights").into(), Msg::Tab(crate::tab::HIGHLIGHTS)),
                     ]
                     .spacing(8),
                 );

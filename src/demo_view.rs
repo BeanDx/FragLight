@@ -78,9 +78,9 @@ pub struct DemoUi {
     pub opening: Option<String>,
     error: Option<String>,
     fix_note: Option<String>,
-    info: Option<Value>,
+    pub info: Option<Value>,
     info_busy: bool,
-    player: Option<String>,
+    pub player: Option<String>,
     picked: BTreeSet<u32>,
     filter: [bool; 4],
     by_score: bool,
@@ -631,6 +631,14 @@ impl App {
 
     /// Recent demos from the archive, click to open. Search by title, file and map.
     fn recent_card(&self) -> Element<'_, Msg> {
+        let open = self.chip_btn(H::Dm(HV_ARCHIVE), t!("Open archive"), Msg::Tab(crate::tab::ARCHIVE));
+        let (meta, body) = self.recent_list(|_| true, open);
+        self.card(t!("Recent demos"), meta, body, Length::Fill)
+    }
+
+    /// Search and cards of the archive's demos whose map passes `fits`, with a button beside the search.
+    /// Demos that weren't parsed yet have no map and always pass
+    pub(crate) fn recent_list<'a>(&'a self, fits: impl Fn(&str) -> bool, btn: Element<'a, Msg>) -> (String, Element<'a, Msg>) {
         let d = &self.demo;
         let current = d.parsed.as_ref().map(|p| p.path.to_lowercase());
         let q = d.query.trim().to_lowercase();
@@ -638,7 +646,7 @@ impl App {
             .arc
             .list
             .iter()
-            .filter(|a| current.as_deref() != Some(a.path.to_lowercase().as_str()))
+            .filter(|a| current.as_deref() != Some(a.path.to_lowercase().as_str()) && (a.map().is_empty() || fits(a.map())))
             .filter(|a| q.is_empty() || a.name().to_lowercase().contains(&q) || a.file.to_lowercase().contains(&q) || home::map_name(a.map()).to_lowercase().contains(&q))
             .collect();
         let total = list.len();
@@ -646,14 +654,14 @@ impl App {
 
         let mut body = column![].spacing(12);
         if self.arc.list.is_empty() {
-            body = body.push(text(t!("The archive is empty for now: demos you open show up here so you can reopen them in one click.")).size(13.5).color(col(DIM)));
-            return self.card(t!("Recent demos"), t!("archive is empty").into(), body, Length::Fill);
+            body = body.push(text(t!("The archive is empty for now: demos you open show up here so you can reopen them in one click.")).size(13.5).color(col(DIM))).push(btn);
+            return (t!("archive is empty").into(), body.into());
         }
         body = body.push(
             row![
                 container(crate::settings_view::input(t!("search: title, file or map"), &d.query, |v| Msg::Demo(DMsg::Query(v)))).width(Length::Fixed(360.0)),
                 space::horizontal(),
-                self.chip_btn(H::Dm(HV_ARCHIVE), t!("Open archive"), Msg::Tab(3)),
+                btn,
             ]
             .spacing(10)
             .align_y(iced::Alignment::Center),
@@ -671,7 +679,7 @@ impl App {
             let more = container(text(label).font(MONO).size(12).color(mix(col(DIM), col(ACC), h))).center_x(Length::Fill).padding([6, 0]);
             body = body.push(hoverable(more, id, Msg::Demo(DMsg::More)));
         }
-        self.card(t!("Recent demos"), t!("{total} in the archive", total), body, Length::Fill)
+        (t!("{total} in the archive", total), body.into())
     }
 
     fn recent_item<'a>(&self, i: usize, a: &'a archive::Demo) -> Element<'a, Msg> {

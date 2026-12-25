@@ -106,7 +106,7 @@ impl App {
             }
             AMsg::Open(path) => {
                 let open = self.demo_open(path);
-                return Task::batch([Task::done(Msg::Tab(1)), open]);
+                return Task::batch([Task::done(Msg::Tab(crate::tab::DEMO)), open]);
             }
             AMsg::Rename(path) => {
                 self.arc_commit();
@@ -136,10 +136,12 @@ impl App {
             // a single demo opens right away, a batch goes to the archive
                 if paths.len() == 1 {
                     let open = self.demo_open(paths.remove(0));
-                    return Task::batch([Task::done(Msg::Tab(1)), open]);
+                    // the CS:GO tab shows the moments of the open demo itself
+                    let tab = if self.tab == crate::tab::CSGO { Task::none() } else { Task::done(Msg::Tab(crate::tab::DEMO)) };
+                    return Task::batch([tab, open]);
                 }
                 let task = self.arc_import(paths);
-                return Task::batch([Task::done(Msg::Tab(3)), task]);
+                return Task::batch([Task::done(Msg::Tab(crate::tab::ARCHIVE)), task]);
             }
         }
         Task::none()

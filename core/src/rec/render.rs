@@ -2291,6 +2291,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                         crate::rec::overlay::show(&app, crate::rec::overlay::OverlayState {
                             phase: if finished { "done" } else if n > 0 || tick.is_some() { "rec" } else if armed { "wait" } else { "load" },
                             key: key.clone(),
+                            title: String::new(),
                             clip: n.clamp(1, total.max(1)),
                             total,
                             pct: pct as f32,

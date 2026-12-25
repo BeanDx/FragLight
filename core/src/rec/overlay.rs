@@ -7,6 +7,8 @@ pub struct OverlayState {
     /// wait: waiting for the key, rec: recording, done: recording finished
     pub phase: &'static str,
     pub key: String,
+    /// what is recorded, instead of the number of the clip; empty: that number
+    pub title: String,
     pub clip: usize,
     pub total: usize,
     pub pct: f32,

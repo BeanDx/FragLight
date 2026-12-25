@@ -399,6 +399,8 @@ pub fn scan_items(path: String, steamid: String, ranges: Vec<(u32, u32)>) -> Res
 
 // --- rewriting skins ---
 
+const LEFT_HANDED: &str = "m_bLeftHanded";
+
 // A skin is sent into the demo once, when the weapon is created, and the owner may not exist yet
 // at that moment (or the weapon gets picked up later). So we change by the instance IDs the scanner
 // found: the same gun looks the same whoever ends up holding it.
@@ -427,6 +429,7 @@ struct Painter {
     checked: u32,
     // ticks the recording seeks back to from the end of their round (see drops_full_packet)
     seeks: Vec<u32>,
+    right_hand: bool,
 }
 
 /// What a copy of a demo is made with
@@ -441,6 +444,8 @@ pub struct Rewrite {
     pub no_end: bool,
     /// where the recording seeks back to from the end of a round
     pub seeks: Vec<u32>,
+    /// the player holds everything in the right hand
+    pub right_hand: bool,
 }
 
 #[derive(Debug, Default)]
@@ -615,6 +620,11 @@ impl DemoRewriter for Painter {
             self.changed += self.phase.is_some() as u32;
             return self.phase.clone();
         }
+        if class == "CCSPlayerPawn" && name == LEFT_HANDED {
+            let turned = self.right_hand && matches!(v, FieldValue::Boolean(true)) && self.is_player_pawn(ctx, e);
+            self.changed += turned as u32;
+            return turned.then_some(FieldValue::Boolean(false));
+        }
         let out = if class == "CCSPlayerPawn" {
             let g = self.plan.gloves?;
             let rest = name.strip_prefix(GLOVE_ATTRS)?;
@@ -754,7 +764,7 @@ impl Painter {
 
 // Writes a copy of the demo with swapped skins and what the recording needs (see Rewrite)
 pub fn rewrite_demo(input: String, output: String, r: Rewrite) -> Result<Rewritten, String> {
-    let Rewrite { steamid, ranges, plan, no_end, seeks } = r;
+    let Rewrite { steamid, ranges, plan, no_end, seeks, right_hand } = r;
     let steamid: u64 = steamid.parse().map_err(|_| t!("invalid steamid"))?;
     big_stack(move || {
     // pass 1: which weapon instances the player actually held in the clips
@@ -773,6 +783,7 @@ pub fn rewrite_demo(input: String, output: String, r: Rewrite) -> Result<Rewritt
             p.plan = plan.unwrap_or_default();
             p.no_end = no_end;
             p.seeks = seeks;
+            p.right_hand = right_hand;
             p.weapon_ids = scan.weapon_ids;
             p.held_paints = scan.held_paints;
         }
@@ -796,6 +807,17 @@ mod tests {
         for (def, token) in real {
             assert_eq!(subclass_token(def), Some(token), "knife {def}");
         }
+    }
+
+    /// HAND_DEMO=<dem of a left-handed player> HAND_PLAYER=<steamid> HAND_OUT=<dem to write>
+    #[test]
+    #[ignore]
+    fn turns_the_hand() {
+        let v = |k: &str| std::env::var(k).unwrap();
+        let r = Rewrite { steamid: v("HAND_PLAYER"), right_hand: true, ..Default::default() };
+        let n = rewrite_demo(v("HAND_DEMO"), v("HAND_OUT"), r).unwrap();
+        println!("{n:?}");
+        assert!(n.changed > 0);
     }
 
     #[derive(Default)]

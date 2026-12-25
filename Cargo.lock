@@ -754,13 +754,16 @@ dependencies = [
 
 [[package]]
 name = "clipforge-core"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "base64 0.22.1",
  "bzip2",
+ "clipforge-transition",
  "flate2",
+ "image",
  "log",
  "minisign-verify",
+ "rayon",
  "rusty-leveldb",
  "ruzstd",
  "serde",
@@ -775,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "clipforge-native"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "arboard",
  "bytemuck",
@@ -791,6 +794,20 @@ dependencies = [
  "serde_json",
  "windows-sys 0.60.2",
  "winresource",
+]
+
+[[package]]
+name = "clipforge-transition"
+version = "0.29.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "image",
+ "pollster",
+ "rayon",
+ "serde",
+ "serde_json",
+ "wgpu",
 ]
 
 [[package]]

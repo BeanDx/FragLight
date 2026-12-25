@@ -278,7 +278,7 @@ impl App {
             HMsg::ToggleHist => h.hist_open = !h.hist_open,
             HMsg::ToggleSess => h.sess_open = !h.sess_open,
             HMsg::Open(path) => {
-                return Task::batch([self.update(Msg::Tab(1)), self.update(Msg::Demo(crate::demo_view::DMsg::Open(path)))]);
+                return Task::batch([self.update(Msg::Tab(crate::tab::DEMO)), self.update(Msg::Demo(crate::demo_view::DMsg::Open(path)))]);
             }
         }
         self.hist_rows();

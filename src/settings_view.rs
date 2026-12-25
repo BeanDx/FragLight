@@ -814,7 +814,7 @@ impl App {
     }
 
     pub(crate) fn subnav_busy(&self) -> bool {
-        self.tab == 6 && self.sn.busy(self.now)
+        self.tab == crate::tab::SETTINGS && self.sn.busy(self.now)
     }
 
     /// Card border flash after a jump from the menu: holds, then fades out

@@ -1,7 +1,7 @@
 // Hint over the game while recording: "press F10", "REC clip 2 of 3", "recording done".
 // It's a separate process of the same app (clipforge-native --overlay): a small borderless always-on-top
 // window that never takes focus or clicks (the game stays active). State comes as JSON lines on stdin:
-// {phase,key,clip,total,pct,x,y,w,h} with the game window position, or null to hide. stdin closing means exit.
+// {phase,key,title,clip,total,pct,x,y,w,h} with the game window position, or null to hide. stdin closing means exit.
 use crate::{ACC, DIM, INK_DARK, LINE, MONO, MONO_B, RED, TEAL, TEXT, UI, UI_B, ca, col, grad};
 use clipforge_core::rec::overlay::{OverlayState, Rect};
 use iced::futures::channel::mpsc;
@@ -26,7 +26,7 @@ static CHILD: Mutex<Option<Child>> = Mutex::new(None);
 pub fn feed(o: &Option<(OverlayState, Rect)>) {
     let Ok(mut g) = CHILD.lock() else { return };
     let line = match o {
-        Some((s, r)) => serde_json::json!({ "phase": s.phase, "key": s.key, "clip": s.clip, "total": s.total, "pct": s.pct, "x": r.0, "y": r.1, "w": r.2, "h": r.3 }).to_string(),
+        Some((s, r)) => serde_json::json!({ "phase": s.phase, "key": s.key, "title": s.title, "clip": s.clip, "total": s.total, "pct": s.pct, "x": r.0, "y": r.1, "w": r.2, "h": r.3 }).to_string(),
         None if g.is_none() => return,
         None => "null".into(),
     };
@@ -71,6 +71,7 @@ fn kill_locked(g: &mut Option<Child>) {
 struct St {
     phase: String,
     key: String,
+    title: String,
     clip: u64,
     total: u64,
     pct: f32,
@@ -110,6 +111,7 @@ fn stdin_events() -> impl iced::futures::Stream<Item = OMsg> {
                             let st = St {
                                 phase: v["phase"].as_str().unwrap_or("wait").to_string(),
                                 key: v["key"].as_str().unwrap_or("F10").to_string(),
+                                title: v["title"].as_str().unwrap_or_default().to_string(),
                                 clip: v["clip"].as_u64().unwrap_or(1),
                                 total: v["total"].as_u64().unwrap_or(1),
                                 pct: v["pct"].as_f64().unwrap_or(0.0) as f32,
@@ -328,7 +330,7 @@ impl Ov {
         let head = row![
             dot,
             text("REC").font(MONO_B).size(17).color(col(RED)),
-            text(t!("clip {i} of {n}", i = st.clip, n = st.total)).font(UI_B).size(19).color(col(TEXT)),
+            text(if st.title.is_empty() { t!("clip {i} of {n}", i = st.clip, n = st.total) } else { st.title.clone() }).font(UI_B).size(19).color(col(TEXT)),
             Space::new().width(Length::Fill),
             text(format!("{pct:.0}%")).font(MONO_B).size(17).color(col(ACC)),
         ]

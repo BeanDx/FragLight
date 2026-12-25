@@ -626,7 +626,7 @@ pub fn start(inp: Input, sink: Sink, stage: &dyn Fn(String), stop: &AtomicBool) 
         // replays of a clip that ends its round start right from the round's end
         let seeks = clips.iter().enumerate().filter(|(i, c)| (!multi || src[*i] == si) && c["endsRound"] == true)
             .filter_map(|(_, c)| c["cine"]["victims"][0]["kill"].as_u64()).map(|k| k as u32 - crate::rec::render::REPLAY_LEAD).collect();
-        let r = crate::skins::rewrite_demo(so.demo.clone(), dst.clone(), crate::skins::Rewrite { steamid: so.player.clone(), ranges, plan, no_end: no_end(si), seeks })?;
+        let r = crate::skins::rewrite_demo(so.demo.clone(), dst.clone(), crate::skins::Rewrite { steamid: so.player.clone(), ranges, plan, no_end: no_end(si), seeks, ..Default::default() })?;
         for i in mine(si).collect::<Vec<_>>() {
             cut_at_leaving(&mut clips[i], r.over, r.left);
         }

@@ -9,6 +9,7 @@ pub mod bodycam;
 pub mod card;
 pub mod cinecam;
 pub mod clip;
+pub mod csgo;
 pub mod demo;
 pub mod diag;
 pub mod ffmpeg;

@@ -8,6 +8,7 @@ mod anim;
 mod aspect;
 mod archive_view;
 mod bodycam_view;
+mod csgo_view;
 mod demo_view;
 mod dossier;
 mod draw;
@@ -36,6 +37,7 @@ mod s3d_model;
 mod s3d_voice;
 mod skins_view;
 mod studio;
+mod style_peek;
 mod sys;
 mod toast;
 
@@ -97,6 +99,14 @@ pub(crate) fn grad(a: f32) -> Background {
 const UI: Font = Font::with_name("Inter");
 const UI_M: Font = Font { weight: iced::font::Weight::Semibold, ..UI };
 pub(crate) const UI_B: Font = Font { weight: iced::font::Weight::Bold, ..UI };
+static FONTS: [&[u8]; 6] = [
+    include_bytes!("../fonts/Inter-Regular.ttf"),
+    include_bytes!("../fonts/Inter-SemiBold.ttf"),
+    include_bytes!("../fonts/Inter-Bold.ttf"),
+    include_bytes!("../fonts/JetBrainsMono-Regular.ttf"),
+    include_bytes!("../fonts/JetBrainsMono-Bold.ttf"),
+    include_bytes!("../fonts/Unbounded-ExtraBold.ttf"),
+];
 pub const MONO: Font = Font::with_name("JetBrains Mono");
 const MONO_B: Font = Font { weight: iced::font::Weight::Bold, ..MONO };
 pub(crate) const HEAD: Font = Font { family: iced::font::Family::Name("Unbounded"), weight: iced::font::Weight::ExtraBold, ..Font::DEFAULT };
@@ -105,11 +115,23 @@ const SIDE: f32 = 248.0;
 const TAB_H: f32 = 42.0;
 const TAB_GAP: f32 = 3.0;
 
-const TABS: [&str; 7] = ["Home", "Demo", "Bodycam", "Archive", "Highlights", "Profile", "Settings"];
-const ICONS: [&str; 7] = [
+/// Tab numbers, in the order of the sidebar
+pub(crate) mod tab {
+    pub const HOME: usize = 0;
+    pub const DEMO: usize = 1;
+    pub const BODYCAM: usize = 2;
+    pub const CSGO: usize = 3;
+    pub const ARCHIVE: usize = 4;
+    pub const HIGHLIGHTS: usize = 5;
+    pub const PROFILE: usize = 6;
+    pub const SETTINGS: usize = 7;
+}
+const TABS: [&str; 8] = ["Home", "Demo", "Bodycam", "CS:GO", "Archive", "Highlights", "Profile", "Settings"];
+const ICONS: [&str; 8] = [
     "M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z",
     "M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM10 9l5 3-5 3z",
     "M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM16.5 7.2v.1",
+    "M4 4h7v7H4zM13 13h7v7h-7zM15 4h2a3 3 0 0 1 3 3v3M20 10l-2-2M20 10l2-2M9 20H7a3 3 0 0 1-3-3v-3M4 14l-2 2M4 14l2 2",
     "M3 5h18v4H3zM5 9v10h14V9M10 13h4",
     "M12 3l2.6 5.6 6.1.7-4.5 4.2 1.2 6L12 16.6 6.6 19.5l1.2-6L3.3 9.3l6.1-.7z",
     "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21c1-4 4-6 8-6s7 2 8 6",
@@ -136,6 +158,7 @@ pub enum H {
     Gl(u32),        // Highlights
     Pf(u32),        // Profile
     Bc(u32),        // Bodycam
+    Cg(u32),        // CS:GO
     S3(u32),        // 3D preview
     Card(u64),      // card hover, by title
     Su(u32),        // setup wizard
@@ -159,6 +182,7 @@ pub enum Msg {
     Music(music_view::MMsg),
     Px(pixel_view::PxMsg),
     Ed(edit_view::EdMsg),
+    Peek(style_peek::PeekMsg),
     Skin(skins_view::SkMsg),
     Render(render_view::RMsg),
     Hist(history_view::HMsg),
@@ -166,6 +190,7 @@ pub enum Msg {
     Gl(gallery_view::GMsg),
     Pf(profile_view::PMsg),
     Bc(bodycam_view::BMsg),
+    Cg(csgo_view::CgMsg),
     S3d(s3d::S3Msg),
     Setup(setup_view::SuMsg),
     Upd(update_view::UMsg),
@@ -297,6 +322,7 @@ struct App {
     gl: gallery_view::GlUi,
     pf: profile_view::PfUi,
     bc: bodycam_view::BcUi,
+    cg: csgo_view::CgUi,
     s3d: Option<s3d::S3d>,
     /// hardware encoder: None while still checking
     gpu: Option<Option<String>>,
@@ -357,6 +383,7 @@ impl App {
             gl: gallery_view::GlUi::default(),
             pf: profile_view::PfUi::default(),
             bc: bodycam_view::BcUi::default(),
+            cg: csgo_view::CgUi::default(),
             s3d: None,
             gpu: None,
             nums: HashMap::new(),
@@ -384,13 +411,17 @@ impl App {
         let game_build = Task::perform(blocking(move || clipforge_core::gamever::sync(&build_cs2)), |b| Msg::Settings(settings_view::SMsg::GameBuild(b)));
         // CLIPFORGE_OPEN opens a demo right away (for testing)
         let open = std::env::var("CLIPFORGE_OPEN").map_or(Task::none(), |p| Task::done(Msg::Demo(demo_view::DMsg::Open(p))));
-        let gallery = if app.tab == 4 { app.gallery_load() } else { Task::none() };
-        let bc = if app.tab == 2 { app.bc_enter() } else { Task::none() };
+        let gallery = if app.tab == tab::HIGHLIGHTS { app.gallery_load() } else { Task::none() };
+        let bc = match app.tab {
+            tab::BODYCAM => app.bc_enter(),
+            tab::CSGO => Task::batch([app.cg_enter(), app.music_enter()]),
+            _ => Task::none(),
+        };
         // CLIPFORGE_LANG_FLIP=1 switches the language back and forth after startup (for testing)
         let flip = if std::env::var("CLIPFORGE_LANG_FLIP").is_ok() {
             let mut steps = Vec::new();
             for l in ["en", "ru", "auto", "en", "ru"] {
-                steps.push(Msg::Tab(6));
+                steps.push(Msg::Tab(tab::SETTINGS));
                 steps.push(Msg::Settings(settings_view::SMsg::Lang(l)));
                 steps.extend((0..TABS.len()).map(Msg::Tab));
             }
@@ -481,7 +512,7 @@ impl App {
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         if !matches!(msg, Msg::Frame(_) | Msg::Sample(_) | Msg::ToastPoll | Msg::Gsi(_) | Msg::Lobby(_) | Msg::Refreshed(_) | Msg::Setup(setup_view::SuMsg::Poll) | Msg::Upd(update_view::UMsg::Poll) | Msg::Render(render_view::RMsg::Poll))
-            && !matches!(msg, Msg::Px(pixel_view::PxMsg::Tick(_) | pixel_view::PxMsg::Shot(..) | pixel_view::PxMsg::Move(_)) | Msg::Ed(edit_view::EdMsg::Tick(_) | edit_view::EdMsg::Shot(..) | edit_view::EdMsg::Move(_)) | Msg::Music(music_view::MMsg::Tick))
+            && !matches!(msg, Msg::Px(pixel_view::PxMsg::Tick(_) | pixel_view::PxMsg::Shot(..) | pixel_view::PxMsg::Move(_)) | Msg::Ed(edit_view::EdMsg::Tick(_) | edit_view::EdMsg::Shot(..) | edit_view::EdMsg::Move(_)) | Msg::Peek(_) | Msg::Music(music_view::MMsg::Tick))
          {
             self.now = Instant::now();
             self.poke = self.now;
@@ -489,7 +520,7 @@ impl App {
         match msg {
             Msg::Frame(t) => {
                 self.now = t;
-                if self.tab == 6 {
+                if self.tab == tab::SETTINGS {
                     return Task::batch([self.s3d_frame(t), self.subnav_frame()]);
                 }
                 return self.s3d_frame(t);
@@ -503,8 +534,11 @@ impl App {
                 self.now = Instant::now();
                 self.focused = f;
                 // the UE editor may have been opened or closed while the window was in the background
-                if f && self.tab == 2 {
+                if f && self.tab == tab::BODYCAM {
                     return self.bc_enter();
+                }
+                if f && self.tab == tab::CSGO {
+                    return self.cg_enter();
                 }
             }
             Msg::Loaded(b) => {
@@ -532,7 +566,7 @@ impl App {
                 let scroll = std::env::var("CLIPFORGE_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()).map_or(Task::none(), |y| {
                     iced::widget::operation::snap_to(SCROLL_ID, iced::widget::scrollable::RelativeOffset { x: 0.0, y })
                 });
-                let pf = if self.tab == 5 { self.profile_enter() } else { Task::none() };
+                let pf = if self.tab == tab::PROFILE { self.profile_enter() } else { Task::none() };
                 return Task::batch([self.lobby_sync(), self.hist_refresh(), scroll, pf]);
             }
             Msg::Refreshed(h) => {
@@ -614,6 +648,7 @@ impl App {
             Msg::Clip(m) => return self.clip_update(m),
             Msg::Px(m) => return self.px_update(m),
             Msg::Ed(m) => return self.ed_update(m),
+            Msg::Peek(m) => return self.peek_update(m),
             Msg::Music(m) => return self.music_update(m),
             Msg::Skin(m) => return self.skin_update(m),
             Msg::Render(m) => {
@@ -626,12 +661,16 @@ impl App {
             Msg::Gl(m) => return self.gallery_update(m),
             Msg::Pf(m) => return self.profile_update(m),
             Msg::Bc(m) => return self.bc_update(m),
+            Msg::Cg(m) => {
+                let t = self.cg_update(m);
+                return Task::batch([t, self.sk_sync()]);
+            }
             Msg::S3d(m) => return self.s3d_update(m),
             Msg::Space => {
                 if self.s3d_open() {
                     return self.s3d_update(s3d::S3Msg::Play);
                 }
-                if self.tab == 4 && self.gl_open() {
+                if self.tab == tab::HIGHLIGHTS && self.gl_open() {
                     return self.gallery_update(gallery_view::GMsg::Play);
                 }
                 if self.music_here() {
@@ -642,7 +681,7 @@ impl App {
             Msg::ToastPoll => {
                 if toast::take_actions().iter().any(|a| a == "home") {
                     let focus = window::latest().and_then(|id| Task::batch([window::minimize(id, false), window::gain_focus(id)]));
-                    return Task::batch([self.update(Msg::Tab(0)), focus]);
+                    return Task::batch([self.update(Msg::Tab(tab::HOME)), focus]);
                 }
             }
             Msg::Escape => {
@@ -652,10 +691,10 @@ impl App {
                 if self.s3d_open() {
                     return self.s3d_update(s3d::S3Msg::Close);
                 }
-                if self.tab == 5 && self.pf_modal_open() {
+                if self.tab == tab::PROFILE && self.pf_modal_open() {
                     return self.profile_update(profile_view::PMsg::FriendsClose);
                 }
-                if self.tab == 4 && self.gl_open() {
+                if self.tab == tab::HIGHLIGHTS && self.gl_open() {
                     return self.gallery_update(gallery_view::GMsg::Escape);
                 }
                 if self.sk.picker.is_some() {
@@ -674,12 +713,14 @@ impl App {
                     self.shown = self.now;
                     self.ink_y.go(tab_y(i), self.now);
                     let enter = match i {
-                        0 => self.hist_refresh(),
+                        tab::HOME => self.hist_refresh(),
                 // the clips folder is reread on every visit, new ones may have shown up
-                        4 => self.gallery_load(),
-                        5 => self.profile_enter(),
-                        2 => self.bc_enter(),
-                        6 => self.subnav_reset(),
+                        tab::HIGHLIGHTS => self.gallery_load(),
+                        tab::PROFILE => self.profile_enter(),
+                        tab::BODYCAM => self.bc_enter(),
+                        tab::CSGO => Task::batch([self.cg_enter(), self.sk_sync(), self.music_enter()]),
+                        tab::DEMO => self.music_enter(),
+                        tab::SETTINGS => self.subnav_reset(),
                         _ => Task::none(),
                     };
                 // all tabs share one scroll: a new tab opens at the top, not where the last one was
@@ -774,6 +815,12 @@ impl App {
         if let Some(s) = self.bc_sub() {
             subs.push(s);
         }
+        if let Some(s) = self.peek_sub() {
+            subs.push(s);
+        }
+        if let Some(s) = self.cg_sub() {
+            subs.push(s);
+        }
         if toast::alive() {
             subs.push(iced::time::every(Duration::from_millis(300)).map(|_| Msg::ToastPoll));
         }
@@ -791,20 +838,21 @@ impl App {
 
     fn view(&self) -> Element<'_, Msg> {
         let content: Element<Msg> = match self.tab {
-            0 => self.home(),
-            1 => self.demo_page(),
-            2 => self.bodycam_page(),
-            3 => self.archive_page(),
-            4 => self.gallery_page(),
-            5 => self.profile_page(),
-            6 => self.settings_page(),
+            tab::HOME => self.home(),
+            tab::DEMO => self.demo_page(),
+            tab::BODYCAM => self.bodycam_page(),
+            tab::CSGO => self.csgo_page(),
+            tab::ARCHIVE => self.archive_page(),
+            tab::HIGHLIGHTS => self.gallery_page(),
+            tab::PROFILE => self.profile_page(),
+            tab::SETTINGS => self.settings_page(),
             _ => self.placeholder(),
         };
         let mut scroll = scrollable(content).id(SCROLL_ID);
-        if self.tab == 6 {
+        if self.tab == tab::SETTINGS {
             scroll = scroll.on_scroll(|_| Msg::Settings(settings_view::SMsg::Scrolled));
         }
-        let settings_move = (self.tab == 6).then_some(Msg::Settings(settings_view::SMsg::Scrolled));
+        let settings_move = (self.tab == tab::SETTINGS).then_some(Msg::Settings(settings_view::SMsg::Scrolled));
         let mut main = stack![
             glide::glide(scroll
                 .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(10).scroller_width(6).margin(2)))
@@ -816,7 +864,7 @@ impl App {
             container(self.win_controls()).width(Length::Fill).align_x(iced::Alignment::End).padding(Padding { top: 8.0, right: 10.0, ..Padding::ZERO }),
         ];
         // Demo wizard: "Back / Next" always sits at the bottom edge, over the scroll
-        if self.tab == 1 {
+        if self.tab == tab::DEMO {
             main = main.push(
                 container(self.wz_nav())
                     .width(Length::Fill)
@@ -835,20 +883,22 @@ impl App {
             canvas(draw::Backdrop(&self.backdrop)).width(Length::Fill).height(Length::Fill),
             row![self.sidebar(), line, main],
         ];
-        if self.tab == 1 {
+        if self.tab == tab::DEMO || self.tab == tab::CSGO {
             if let Some(p) = self.skin_picker() {
                 all = all.push(p);
             }
+        }
+        if self.tab == tab::DEMO {
             if let Some(p) = self.card_modal() {
                 all = all.push(p);
             }
         }
-        if self.tab == 5 {
+        if self.tab == tab::PROFILE {
             if let Some(m) = self.pf_modal() {
                 all = all.push(m);
             }
         }
-        if self.tab == 4 {
+        if self.tab == tab::HIGHLIGHTS {
             if let Some(m) = self.gallery_modal() {
                 all = all.push(m);
             }
@@ -891,7 +941,7 @@ impl App {
         let tabs = stack![canvas(ink).width(Length::Fill).height(Length::Fill), tabs].height(TABS.len() as f32 * (TAB_H + TAB_GAP));
 
         let mut side = column![brand, tabs];
-        if self.tab == 6 {
+        if self.tab == tab::SETTINGS {
             side = side.push(self.settings_subnav());
         }
         let mut side = side.push(space::vertical());
@@ -1510,6 +1560,7 @@ fn main() -> iced::Result {
     if std::env::args().any(|a| a == "--toast") {
         return toast::run();
     }
+    std::thread::spawn(clipforge_core::csgo::recover);
     let mut app = iced::application(App::new, App::update, App::view)
         .title("FragLight")
         .subscription(App::subscription)
@@ -1526,14 +1577,7 @@ fn main() -> iced::Result {
         .window_size(Size::new(1440.0, 900.0))
         .centered()
         .antialiasing(true);
-    for f in [
-        &include_bytes!("../fonts/Inter-Regular.ttf")[..],
-        &include_bytes!("../fonts/Inter-SemiBold.ttf")[..],
-        &include_bytes!("../fonts/Inter-Bold.ttf")[..],
-        &include_bytes!("../fonts/JetBrainsMono-Regular.ttf")[..],
-        &include_bytes!("../fonts/JetBrainsMono-Bold.ttf")[..],
-        &include_bytes!("../fonts/Unbounded-ExtraBold.ttf")[..],
-    ] {
+    for f in FONTS {
         app = app.font(f);
     }
     app.run()

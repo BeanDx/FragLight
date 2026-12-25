@@ -190,6 +190,9 @@ pub struct Choice {
     pub weapons: BTreeMap<String, Chosen>,
     pub knife: Option<Chosen>,
     pub gloves: Option<Chosen>,
+    /// what CS:GO shows for skins it doesn't have, by csgo::looks::key
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub csgo: BTreeMap<String, Chosen>,
 }
 
 impl Choice {
@@ -234,7 +237,7 @@ pub fn choice(path: &str, steamid: &str) -> Choice {
 pub fn save_choice(path: &str, steamid: &str, c: &Choice) -> Result<(), String> {
     let mut all = all_choices();
     let key = format!("{path}|{steamid}");
-    if c.is_empty() {
+    if c.is_empty() && c.csgo.is_empty() {
         all.remove(&key);
     } else {
         all.insert(key, c.clone());

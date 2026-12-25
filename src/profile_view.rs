@@ -788,7 +788,7 @@ impl App {
             .spacing(18)
             .align_y(iced::Alignment::Center);
         if !self.has_key() {
-            r = r.push(self.pf_btn(HV_SETTINGS, t!("open settings").into(), true, Msg::Tab(6)));
+            r = r.push(self.pf_btn(HV_SETTINGS, t!("open settings").into(), true, Msg::Tab(crate::tab::SETTINGS)));
         }
         panel(r)
     }

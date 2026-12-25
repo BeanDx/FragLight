@@ -1,0 +1,16 @@
+[package]
+name = "clipforge-transition"
+version = "0.29.0"
+edition = "2024"
+
+# Joins two recordings of the same moment (CS2 and CS:GO) into one video: in the transition the first
+# picture is taken apart piece by piece and the second one is put together in its place.
+[dependencies]
+wgpu = "27"
+pollster = "0.4"
+glam = "0.25"
+bytemuck = { version = "1", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -129,9 +129,9 @@ impl Local {
     }
 }
 
-// Opens a link in the default browser (https only)
+// Opens a link in the default browser, or a Steam page in Steam
 pub fn open_url(url: &str) {
-    if !url.starts_with("https://") {
+    if !url.starts_with("https://") && !url.starts_with("steam://install/") {
         return;
     }
     let mut cmd = Command::new("rundll32");

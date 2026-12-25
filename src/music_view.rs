@@ -1,12 +1,14 @@
 // Music on the Sound step: a track is found by name, its audio and synced lyrics come by themselves, and
 // "Listen with kills" plays the finished video's sound without the game. The work is in clipforge_core::music,
-// here are the search box, the panel of the picked track and the playback.
+// here are the search box, the panel of the picked track and the playback. The CS:GO tab uses the same card with a
+// track of its own.
 use crate::player::Sound;
 use crate::studio::{slider_style, sub};
 use crate::{ACC, DIM, LINE, LINE_HI, MONO, MONO_B, RED, TEAL, TEXT, UI_M, WARN};
 use crate::{App, H, Msg, blocking, ca, col, fade, grad, mix, white};
 use clipforge_core::job;
 use clipforge_core::music::analysis::Analysis;
+use clipforge_core::music::fit::{Fit, Placed};
 use clipforge_core::music::load::{self, Ev, Preview};
 use clipforge_core::music::lyrics::Found;
 use clipforge_core::music::{Audio, Fail, From, Step, Track, catalog};
@@ -66,6 +68,10 @@ pub enum MMsg {
 
 #[derive(Default)]
 pub struct MusicUi {
+    /// the card is the one of the CS:GO tab, otherwise of the Sound step
+    csgo: bool,
+    /// track that everything below was loaded for
+    of: Option<Track>,
     query: String,
     /// number of the last search: older ones see that nobody waits for them
     seq: Arc<AtomicU64>,
@@ -164,10 +170,37 @@ fn time(s: f64) -> String {
 
 impl App {
     pub(crate) fn music_here(&self) -> bool {
-        self.tab == 1 && self.wz_step() == STEP_SOUND
+        self.tab == crate::tab::CSGO || (self.tab == crate::tab::DEMO && self.wz_step() == STEP_SOUND)
     }
 
-    /// The Sound step has opened: the picked track gets ready
+    /// The picked track of the place whose card is open
+    fn mus_track(&self) -> Option<&Track> {
+        if self.mus.csgo { self.cg.cfg.music.as_ref() } else { self.clip.music.as_ref() }
+    }
+
+    fn mus_set(&mut self, t: Option<Track>) {
+        if self.mus.csgo { self.cg.cfg.music = t } else { self.clip.music = t }
+        self.mus_save();
+    }
+
+    fn mus_vol(&self) -> f32 {
+        if self.mus.csgo { self.cg.cfg.music_vol } else { self.clip.music_vol }
+    }
+
+    fn mus_save(&mut self) {
+        if self.mus.csgo { crate::csgo_view::save_cfg(&self.cg.cfg) } else { self.save_clip(None) }
+    }
+
+    /// The clip will be another one: what "Listen with kills" plays is out of date
+    pub(crate) fn music_stale(&mut self) {
+        if self.mus.sound.as_ref().is_some_and(|s| s.0) {
+            self.mus.sound = None;
+        }
+        self.mus.preview = None;
+        self.mus.build_err = None;
+    }
+
+    /// The Sound step or the CS:GO tab has opened: the picked track gets ready
     pub(crate) fn music_enter(&mut self) -> Task<Msg> {
         // CLIPFORGE_MUSIC=<name> types it into the search (for testing)
         static AUTO: std::sync::Once = std::sync::Once::new();
@@ -177,15 +210,21 @@ impl App {
                 AUTO.call_once(|| auto = Task::done(Msg::Music(MMsg::Query(q))));
             }
         }
-        if self.music_here() && self.clip.music.is_some() && self.mus.pcm.is_none() && !self.mus.loading && self.mus.err.is_none() {
+        if !self.music_here() {
+            return auto;
+        }
+        self.mus.csgo = self.tab == crate::tab::CSGO;
+        let other = self.mus.of.as_ref() != self.mus_track();
+        if self.mus_track().is_some() && (other || (self.mus.pcm.is_none() && !self.mus.loading && self.mus.err.is_none())) {
             return Task::batch([auto, self.music_load()]);
         }
         auto
     }
 
     fn music_load(&mut self) -> Task<Msg> {
-        let Some(track) = self.clip.music.clone() else { return Task::none() };
+        let Some(track) = self.mus_track().cloned() else { return Task::none() };
         self.mus.reset();
+        self.mus.of = Some(track.clone());
         self.mus.loading = true;
         let (run, stop, hlae) = (self.mus.run, self.mus.stop.clone(), self.settings.paths.hlae.clone());
         let (tx, rx) = mpsc::unbounded();
@@ -252,14 +291,26 @@ impl App {
     }
 
     fn music_pick(&mut self, t: Track) -> Task<Msg> {
-        self.clip.music = Some(t);
-        self.save_clip(None);
+        self.mus_set(Some(t));
         self.music_load()
+    }
+
+    /// The card as it is with a track that is ready
+    #[cfg(test)]
+    pub(crate) fn mus_test(&mut self) {
+        self.mus.csgo = self.tab == crate::tab::CSGO;
+        self.mus.of = self.mus_track().cloned();
+        self.mus.audio = Some(Audio { path: PathBuf::new(), secs: 180.0, from: From::Pc, name: String::new() });
+        let curve = (0..1800).map(|i| -14.0 + 8.0 * (i as f32 * 0.05).sin()).collect();
+        self.mus.rhythm = Some(Arc::new(Analysis { secs: 180.0, bpm: 120.0, confidence: 0.9, loudness: -12.0, curve, ..Default::default() }));
     }
 
     /// Puts together the sound of the video
     fn music_build(&mut self) -> Task<Msg> {
         let (Some(pcm), Some(a)) = (self.mus.pcm.clone(), self.mus.rhythm.clone()) else { return Task::none() };
+        if self.mus.csgo {
+            return self.music_build_csgo(pcm, a);
+        }
         let Some(inp) = self.render_input() else { return Task::none() };
         self.mus.building = true;
         self.mus.build_err = None;
@@ -270,6 +321,28 @@ impl App {
             let ff = clipforge_core::ffmpeg::find(&hlae).unwrap_or_default();
             let p = load::preview(&ff, &pcm, &a, v, vol);
             Ok((videos, p))
+        };
+        Task::perform(blocking(work), move |r| Msg::Music(MMsg::Built(run, r)))
+    }
+
+    /// The same for the picked moment of the CS:GO tab
+    fn music_build_csgo(&mut self, pcm: Arc<Vec<i16>>, a: Arc<Analysis>) -> Task<Msg> {
+        let Some((moments, turns)) = self.cg_picked() else { return Task::none() };
+        self.mus.building = true;
+        self.mus.build_err = None;
+        let (run, cfg) = (self.mus.run, self.cg.cfg.clone());
+        let work = move || {
+            let (sound, b) = clipforge_core::csgo::preview(&moments, &turns, &cfg, &pcm, &a)?;
+            let kills = b.hits.iter().enumerate().filter(|(_, h)| h.kill).map(|(i, h)| Placed {
+                was: h.at,
+                at: h.at,
+                beat: b.offset + h.at - h.off.unwrap_or(0.0),
+                off: h.off.unwrap_or(0.0),
+                div: h.off.is_some() as u8,
+                drop: b.drop == Some(i),
+            });
+            let fit = Fit { offset: b.offset, secs: b.secs, kills: kills.collect(), ..Default::default() };
+            Ok((Vec::new(), Preview { pcm: Arc::new(sound), fit }))
         };
         Task::perform(blocking(work), move |r| Msg::Music(MMsg::Built(run, r)))
     }
@@ -343,7 +416,7 @@ impl App {
                 }
                 // CLIPFORGE_MUSIC_PICK=1 takes the first one, =listen also plays the video (for testing)
                 if let Ok(v) = std::env::var("CLIPFORGE_MUSIC_PICK") {
-                    if self.clip.music.is_none() && !self.mus.list.is_empty() {
+                    if self.mus_track().is_none() && !self.mus.list.is_empty() {
                         let t = self.music_update(MMsg::Pick(0));
                         self.mus.want = (v == "listen").then_some(true);
                         return t;
@@ -379,8 +452,8 @@ impl App {
             MMsg::File(Some(Err(e))) => m.search_err = Some(e),
             MMsg::Clear => {
                 m.reset();
-                self.clip.music = None;
-                self.save_clip(None);
+                m.of = None;
+                self.mus_set(None);
             }
             MMsg::Retry => return self.music_load(),
             MMsg::Ev(run, e) => {
@@ -422,8 +495,8 @@ impl App {
             }
             MMsg::Play(shots) => return self.music_play(shots),
             MMsg::Space => {
-                if self.clip.music.is_some() {
-                    let shots = m.sound.as_ref().is_none_or(|s| s.0);
+                if self.mus_track().is_some() {
+                    let shots = self.mus.sound.as_ref().map_or(self.mus_kills(), |s| s.0);
                     return self.music_play(shots);
                 }
             }
@@ -455,9 +528,12 @@ impl App {
                     s.seek(f as f64 * s.secs());
                 }
             }
-            MMsg::Volume(v) => self.clip.music_vol = v as f32 / 100.0,
+            MMsg::Volume(v) => {
+                let vol = if m.csgo { &mut self.cg.cfg.music_vol } else { &mut self.clip.music_vol };
+                *vol = v as f32 / 100.0;
+            }
             MMsg::VolumeSet => {
-                self.save_clip(None);
+                self.mus_save();
                 // the new balance is heard at once, from the same place
                 if let Some((true, s)) = &self.mus.sound {
                     if s.playing() {
@@ -468,6 +544,11 @@ impl App {
             }
         }
         Task::none()
+    }
+
+    /// There are kills to listen with
+    fn mus_kills(&self) -> bool {
+        !self.mus.csgo || self.cg_picked().is_some()
     }
 
     pub(crate) fn music_sub(&self) -> Option<Subscription<Msg>> {
@@ -488,7 +569,7 @@ impl App {
     }
 
     fn mus_row<'a>(&self, i: usize, t: &'a Track) -> Element<'a, Msg> {
-        let on = self.clip.music.as_ref() == Some(t);
+        let on = self.mus_track() == Some(t);
         let id = H::St(HV_ROW + i as u32);
         let (h, sl) = (if on { 0.0 } else { self.hv(id) }, self.sel(id, on));
         let mut line = row![
@@ -517,7 +598,7 @@ impl App {
         mouse_area(b).on_press(Msg::Music(MMsg::Pick(i))).on_enter(Msg::Hover(id, true)).on_exit(Msg::Hover(id, false)).interaction(mouse::Interaction::Pointer).into()
     }
 
-    /// Music card of the Sound step
+    /// Music card of the Sound step and of the CS:GO tab
     pub(crate) fn music_card(&self) -> Element<'_, Msg> {
         let m = &self.mus;
         let input = text_input(t!("track name or artist"), &m.query)
@@ -527,11 +608,12 @@ impl App {
             .padding([11, 14])
             .style(crate::studio::field_style);
         let find = self.go_btn(H::St(HV_FIND), t!("Find").into(), m.query.trim().chars().count() > 1, Msg::Music(MMsg::Submit));
+        let what = if m.csgo { t!("Any song by its name. The kills and the switches land on its beats, the game isn't sped up for that.") } else { t!("Any song by its name: the audio and synced lyrics come by themselves.") };
         let mut body = column![].spacing(12);
-        if let Some(t) = &self.clip.music {
+        if let Some(t) = self.mus_track() {
             body = body.push(self.mus_panel(t));
         }
-        body = body.push(column![sub(t!("find a track"), t!("Any song by its name: the audio and synced lyrics come by themselves.")), row![input, find].spacing(10).align_y(iced::Alignment::Center)].spacing(10));
+        body = body.push(column![sub(t!("find a track"), what), row![input, find].spacing(10).align_y(iced::Alignment::Center)].spacing(10));
 
         if m.searching {
             let s = m.search_step.as_ref().map_or(t!("searching...").to_string(), step_text);
@@ -556,7 +638,7 @@ impl App {
         }
         links = links.push(self.mus_link(HV_FILE, t!("Use my own file").into(), MMsg::PickFile));
         body = body.push(links);
-        let meta = self.clip.music.as_ref().map_or(t!("no track").to_string(), |t| t.title.clone());
+        let meta = self.mus_track().map_or(t!("no track").to_string(), |t| t.title.clone());
         self.card(t!("Music"), meta, body, Length::Fill)
     }
 
@@ -606,10 +688,10 @@ impl App {
                     (_, false) => t!("▶ Track").into(),
                 }
             };
-            let vol = (self.clip.music_vol * 100.0).round() as u32;
+            let vol = (self.mus_vol() * 100.0).round() as u32;
             c = c.push(
                 row![
-                    self.go_btn(H::St(HV_LISTEN), label(true), true, Msg::Music(MMsg::Play(true))),
+                    self.go_btn(H::St(HV_LISTEN), label(true), self.mus_kills(), Msg::Music(MMsg::Play(true))),
                     self.ghost_btn(H::St(HV_PLAY), label(false), Msg::Music(MMsg::Play(false))),
                     space::horizontal(),
                     text(t!("music next to the shots")).size(12.5).color(col(DIM)),
@@ -630,7 +712,10 @@ impl App {
             if let Some(e) = &m.build_err {
                 c = c.push(text(e.as_str()).size(13).color(col(RED)));
             }
-            c = c.push(self.mus_lyrics());
+            // the clips of the CS:GO tab have no lyrics
+            if !m.csgo {
+                c = c.push(self.mus_lyrics());
+            }
         }
         container(c)
             .padding([16, 18])

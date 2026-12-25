@@ -440,7 +440,7 @@ impl App {
             }
             SuMsg::Watch => {
                 self.setup_finish();
-                return self.update(Msg::Tab(4));
+                return self.update(Msg::Tab(crate::tab::HIGHLIGHTS));
             }
         }
         Task::none()

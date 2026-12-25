@@ -222,7 +222,7 @@ impl Reqs {
     }
 }
 
-fn fmt_dur(s: f64) -> String {
+pub(crate) fn fmt_dur(s: f64) -> String {
     if s >= 60.0 { t!("{m} min {s} s", m = (s / 60.0).floor(), s = format!("{:02}", (s % 60.0).round() as u32)) } else { t!("{n} s", n = s.round()) }
 }
 
@@ -258,7 +258,7 @@ impl App {
     }
 
     /// Map of the open demo (from the dossier or the archive)
-    fn bc_map(&self) -> String {
+    pub(crate) fn bc_map(&self) -> String {
         if let Some(m) = self.demo_info().and_then(|i| i["map"].as_str()) {
             return m.to_string();
         }
@@ -271,7 +271,7 @@ impl App {
     }
 
     /// The chosen player's moments by round
-    fn bc_clips(&self) -> Vec<&Clip> {
+    pub(crate) fn bc_clips(&self) -> Vec<&Clip> {
         let (Some(p), Some(id)) = (self.demo.parsed.as_ref().filter(|_| self.demo.opening.is_none()), self.demo_player()) else { return vec![] };
         let mut v: Vec<&Clip> = p.clips.iter().filter(|c| c.steamid == id).collect();
         v.sort_by_key(|c| c.round);
@@ -1063,29 +1063,7 @@ impl App {
             body = body.push(empty(t!("The {map} level isn't built in your Unreal project yet. It has to be pulled from CS2: ~2 GB, ~15 min.", map = home::map_name(&map)), btns));
         } else {
             // players
-            let mut btns: Vec<Element<Msg>> = Vec::new();
-            for (i, pl) in players.iter().enumerate() {
-                let on = me.is_some_and(|m| m.id == pl.id);
-                let id = H::Bc(HV_PLAYER + i as u32);
-                let h = if on { 0.0 } else { self.hv(id) };
-                let sl = self.sel(id, on);
-                let b = container(
-                    column![
-                        text(pl.name.clone()).font(UI_M).size(13.5).color(mix(mix(col(TEXT), Color::WHITE, h), Color::WHITE, sl)).wrapping(text::Wrapping::None),
-                        text(format!("{} K", pl.kills)).font(MONO).size(10.5).color(col(DIM)),
-                    ]
-                    .spacing(3),
-                )
-                .padding([8, 12])
-                .width(Length::Fill)
-                .clip(true)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(mix(white(0.02 + 0.04 * h), ca(ACC, 0.1), sl))),
-                    border: Border { color: mix(mix(col(LINE_HI), col(0x44444f), h), ca(ACC, 0.7), sl), width: 1.0, radius: 12.0.into() },
-                    ..Default::default()
-                });
-                btns.push(hoverable(b, id, Msg::Demo(crate::demo_view::DMsg::Player(pl.id.clone()))));
-            }
+            let btns = self.player_tiles(|i| H::Bc(HV_PLAYER + i));
             if !btns.is_empty() {
                 body = body.push(crate::demo_view::grid(btns, 5));
             }
@@ -1102,8 +1080,44 @@ impl App {
         self.card(t!("Moment"), meta, body, Length::Fill)
     }
 
+    /// The players of the open demo as buttons; the chosen one is shared by every tab
+    pub(crate) fn player_tiles(&self, id: impl Fn(u32) -> H) -> Vec<Element<'_, Msg>> {
+        let players = self.demo.parsed.as_ref().map(|p| p.players.as_slice()).unwrap_or_default();
+        let me = self.demo_player();
+        let mut btns: Vec<Element<Msg>> = Vec::new();
+        for (i, pl) in players.iter().enumerate() {
+            let on = me.as_deref() == Some(pl.id.as_str());
+            let hid = id(i as u32);
+            let h = if on { 0.0 } else { self.hv(hid) };
+            let sl = self.sel(hid, on);
+            let b = container(
+                column![
+                    text(pl.name.clone()).font(UI_M).size(13.5).color(mix(mix(col(TEXT), Color::WHITE, h), Color::WHITE, sl)).wrapping(text::Wrapping::None),
+                    text(format!("{} K", pl.kills)).font(MONO).size(10.5).color(col(DIM)),
+                ]
+                .spacing(3),
+            )
+            .padding([8, 12])
+            .width(Length::Fill)
+            .clip(true)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(mix(white(0.02 + 0.04 * h), ca(ACC, 0.1), sl))),
+                border: Border { color: mix(mix(col(LINE_HI), col(0x44444f), h), ca(ACC, 0.7), sl), width: 1.0, radius: 12.0.into() },
+                ..Default::default()
+            });
+            btns.push(hoverable(b, hid, Msg::Demo(crate::demo_view::DMsg::Player(pl.id.clone()))));
+        }
+        btns
+    }
+
     fn bc_moment<'a>(&self, c: &Clip, on: bool) -> Element<'a, Msg> {
-        let id = H::Bc(HV_MO + c.round);
+        let sec = (c.end - c.start) as f64 / 64.0;
+        let sub = t!("{sec} s · {n} frames", sec = format!("{sec:.1}"), n = (sec * 30.0).round());
+        self.moment_tile(c, on, H::Bc(HV_MO + c.round), H::Bc(HV_MO + 1000 + c.round), sub, Msg::Bc(BMsg::Pick(c.round)))
+    }
+
+    /// A moment as a selectable card; `id3d` is the 3D preview button on it
+    pub(crate) fn moment_tile<'a>(&self, c: &Clip, on: bool, id: H, id3d: H, sub: String, msg: Msg) -> Element<'a, Msg> {
         let h = if on { 0.0 } else { self.hv(id) };
         let sl = self.sel(id, on);
         let k = match c.kind.as_str() {
@@ -1112,7 +1126,6 @@ impl App {
             "multi" => col(WARN),
             _ => col(TEAL),
         };
-        let sec = (c.end - c.start) as f64 / 64.0;
         let tag = |s: String| -> Element<'a, Msg> {
             container(text(s).font(MONO).size(10).color(k))
                 .padding([2, 6])
@@ -1138,12 +1151,12 @@ impl App {
         if c.hs > 0 {
             top = top.push(tag(format!("{} HS", c.hs)));
         }
-        top = top.push(space::horizontal()).push(self.moment_3d(c, H::Bc(HV_MO + 1000 + c.round))).push(radio);
+        top = top.push(space::horizontal()).push(self.moment_3d(c, id3d)).push(radio);
         let stripe = container(Space::new()).width(3).height(56).style(move |_| container::Style {
             background: Some(Background::Color(mix(fade(k, 0.55 + 0.45 * h), col(ACC), sl))),
             ..Default::default()
         });
-        let inner = column![top, text(t!("{sec} s · {n} frames", sec = format!("{sec:.1}"), n = (sec * 30.0).round())).font(MONO).size(10.5).color(col(DIM))].spacing(6);
+        let inner = column![top, text(sub).font(MONO).size(10.5).color(col(DIM))].spacing(6);
         let card = container(row![stripe, container(inner).padding([11, 12]).width(Length::Fill)].align_y(iced::Alignment::Center))
             .width(Length::Fill)
             .clip(true)
@@ -1152,7 +1165,7 @@ impl App {
                 border: Border { color: mix(mix(col(LINE_HI), white(0.22), h), ca(ACC, 0.8), sl), width: 1.0, radius: 10.0.into() },
                 ..Default::default()
             });
-        hoverable(crate::shift::shift(card, iced::Vector::new(0.0, -h)), id, Msg::Bc(BMsg::Pick(c.round)))
+        hoverable(crate::shift::shift(card, iced::Vector::new(0.0, -h)), id, msg)
     }
 
     // ---- settings ----
@@ -1254,7 +1267,7 @@ impl App {
         } else {
             if let Some(f) = &b.result {
                 btns = btns.push(self.ghost_btn(H::Bc(HV_SHOW), t!("Show file").into(), Msg::Bc(BMsg::Reveal(f.clone()))));
-                btns = btns.push(self.ghost_btn(H::Bc(HV_GALLERY), t!("To highlights").into(), Msg::Tab(4)));
+                btns = btns.push(self.ghost_btn(H::Bc(HV_GALLERY), t!("To highlights").into(), Msg::Tab(crate::tab::HIGHLIGHTS)));
             }
             btns = btns.push(self.go_btn(H::Bc(HV_GO), t!("Render in Unreal").into(), can, Msg::Bc(BMsg::Start)));
         }
@@ -1277,15 +1290,15 @@ impl App {
     }
 }
 
-fn empty<'a>(msg: String, btns: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
+pub(crate) fn empty<'a>(msg: String, btns: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
     column![text(msg).size(14).color(col(0xc9d2dc)), row(btns).spacing(8).align_y(iced::Alignment::Center)].spacing(10).into()
 }
 
-fn hoverable<'a>(e: impl Into<Element<'a, Msg>>, id: H, msg: Msg) -> Element<'a, Msg> {
+pub(crate) fn hoverable<'a>(e: impl Into<Element<'a, Msg>>, id: H, msg: Msg) -> Element<'a, Msg> {
     mouse_area(e).on_press(msg).on_enter(Msg::Hover(id, true)).on_exit(Msg::Hover(id, false)).interaction(mouse::Interaction::Pointer).into()
 }
 
-fn bar<'a>(p: f32, h: f32) -> Element<'a, Msg> {
+pub(crate) fn bar<'a>(p: f32, h: f32) -> Element<'a, Msg> {
     let p = p.clamp(0.0, 1.0);
     let track = move |_: &iced::Theme| container::Style {
         background: Some(Background::Color(col(LINE))),

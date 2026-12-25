@@ -1,8 +1,10 @@
 // "Skins" step of the Demo wizard: which weapons the player holds in the picked clips (demo parse,
 // core::skins), the skin catalog with images, and the skin picker.
 // The choice is stored per demo and player (core::skincat); skins are swapped at render time.
+// The CS:GO tab shows the same list, with a replacement for every skin that CS:GO doesn't have.
 use crate::{App, H, Msg, blocking, ca, col, fade, mix, white};
 use crate::{ACC, DIM, LINE, LINE_HI, MONO, MONO_B, TEXT, UI_M, WARN};
+use clipforge_core::csgo::looks;
 use clipforge_core::skincat::{self, Catalog, Choice, Chosen, Skin};
 use clipforge_core::skins::{Item, Scan};
 use iced::widget::{Space, column, container, image, mouse_area, opaque, row, scrollable, slider, space, text, text_input};
@@ -38,6 +40,10 @@ pub enum SkMsg {
     Scanned(String, Result<Scan, String>),
     Img(String, Option<PathBuf>),
     Open(Kind),
+    /// pick what CS:GO shows for a skin it doesn't have
+    Swap(Kind),
+    /// back to the automatic one
+    SwapReset(Kind),
     Model(u16),
     Query(String),
     Sel(u16, u32),
@@ -56,6 +62,8 @@ pub enum SkMsg {
 
 pub struct Picker {
     kind: Kind,
+    /// the skin that needs a replacement in CS:GO: only skins of CS:GO are listed
+    swap: Option<Chosen>,
     /// model (knives can change it)
     def: u16,
     defs: Vec<u16>,
@@ -74,6 +82,8 @@ pub struct SkUi {
     scans: HashMap<String, Scan>,
     scanning: Option<String>,
     err: Option<String>,
+    /// the clips that couldn't be parsed: they are tried again only by the button
+    failed: Option<String>,
     /// skin choice for "demo|player"
     key: String,
     pub choice: Choice,
@@ -109,6 +119,9 @@ impl App {
     /// Every demo of the render: the open one (if moments are picked in it), then the reel's.
     /// Skins are kept per demo and player, and the render repaints each demo with its own choice
     fn sk_targets(&self) -> Vec<SkTarget> {
+        if self.tab == crate::tab::CSGO {
+            return self.cg_skins().map(|(path, player, ranges)| SkTarget { path, player, ranges, map: self.demo_map(), open: true }).into_iter().collect();
+        }
         let mut v: Vec<SkTarget> = Vec::new();
         if let Some((path, player, ranges)) = self.demo.skin_target() {
             v.push(SkTarget { path, player, ranges, map: self.demo_map(), open: true });
@@ -144,7 +157,7 @@ impl App {
 
     /// On the Skins step: load the choice for this demo and player, the catalog, and parse items
     pub(crate) fn sk_sync(&mut self) -> Task<Msg> {
-        if self.wz_step() != 5 {
+        if self.tab != crate::tab::CSGO && self.wz_step() != 5 {
             return Task::none();
         }
         let Some((path, player, k, rk, ranges)) = self.sk_keys() else {
@@ -158,12 +171,12 @@ impl App {
             self.sk.picker = None;
         }
         self.sk_recount();
-        if self.sk.cat.is_none() && !self.sk.cat_busy {
+        if self.sk.cat.is_none() && !self.sk.cat_busy && self.sk.cat_err.is_none() {
             self.sk.cat_busy = true;
             self.sk.cat_err = None;
             tasks.push(Task::perform(blocking(|| skincat::load().map(Arc::new)), |r| Msg::Skin(SkMsg::Catalog(r))));
         }
-        if !self.sk.scans.contains_key(&rk) && self.sk.scanning.is_none() {
+        if !self.sk.scans.contains_key(&rk) && self.sk.scanning.is_none() && self.sk.failed.as_ref() != Some(&rk) {
             self.sk.scanning = Some(rk.clone());
             self.sk.err = None;
             tasks.push(Task::perform(blocking(move || clipforge_core::skins::scan_items(path, player, ranges)), move |r| Msg::Skin(SkMsg::Scanned(rk.clone(), r))));
@@ -198,7 +211,7 @@ impl App {
 
     fn picker_list<'c>(&self, cat: &'c Catalog, p: &Picker) -> Vec<&'c Skin> {
         let q = p.query.trim().to_lowercase();
-        cat.by_weapon.get(&p.def).map(|v| v.iter().filter(|s| q.is_empty() || s.name.to_lowercase().contains(&q)).collect()).unwrap_or_default()
+        cat.by_weapon.get(&p.def).map(|v| v.iter().filter(|s| p.swap.is_none() || looks::exists(s.def, s.paint)).filter(|s| q.is_empty() || s.name.to_lowercase().contains(&q)).collect()).unwrap_or_default()
     }
 
     fn sk_save(&mut self) {
@@ -262,6 +275,8 @@ impl App {
             }
             SkMsg::Scan => {
                 self.sk.err = None;
+                self.sk.cat_err = None;
+                self.sk.failed = None;
                 if let Some((.., rk, _)) = self.sk_keys() {
                     self.sk.scans.remove(&rk);
                 }
@@ -275,7 +290,10 @@ impl App {
                     Ok(s) => {
                         self.sk.scans.insert(rk, s);
                     }
-                    Err(e) => self.sk.err = Some(e),
+                    Err(e) => {
+                        self.sk.err = Some(e);
+                        self.sk.failed = Some(rk);
+                    }
                 }
                 // the picked clips may have changed while we were parsing
                 let t = self.sk_sync();
@@ -290,25 +308,34 @@ impl App {
             SkMsg::Img(url, p) => {
                 self.sk.imgs.insert(url, p.map(image::Handle::from_path));
             }
-            SkMsg::Open(kind) => {
+            SkMsg::Open(_) | SkMsg::Swap(_) => {
+                let (SkMsg::Open(kind) | SkMsg::Swap(kind)) = m else { return Task::none() };
                 let Some(cat) = self.sk.cat.clone() else { return Task::none() };
-                let cur = self.current(kind);
-                let orig = self.orig_of(kind);
+                let mut cur = self.current(kind);
+                let mut orig = self.orig_of(kind);
+                let swap = cur.or(orig).filter(|_| matches!(m, SkMsg::Swap(_)));
+                if let Some(c) = &swap {
+                    cur = Some(looks::shown(c, &self.sk.choice));
+                    orig = None;
+                }
                 let base = match kind {
                     Kind::Weapon(d) => d,
                     Kind::Knife => self.knife_item().map_or(cat.knives.first().copied().unwrap_or(500), |k| k.def),
                     // default gloves (index 0) aren't a model to pick: start from the first real one
                     Kind::Gloves => self.sk_scan().and_then(|s| s.gloves.as_ref()).map(|g| g.def).filter(|d| *d != 0).or(cat.gloves.first().copied()).unwrap_or(0),
                 };
-                let defs = match kind {
+                let base = swap.map_or(base, |_| cur.map_or(base, |c| c.def));
+                let defs: Vec<u16> = match kind {
                     Kind::Knife => std::iter::once(base).chain(cat.knives.iter().copied().filter(|d| *d != base)).collect(),
                     Kind::Gloves => std::iter::once(base).chain(cat.gloves.iter().copied().filter(|d| *d != base)).collect(),
                     _ => vec![base],
                 };
+                let defs = defs.into_iter().filter(|d| swap.is_none() || looks::exists(*d, 0)).collect();
                 let seed = cur.or(orig).map_or(1, |c| c.seed);
                 let wear = cur.or(orig).map_or(0.05, |c| c.wear);
                 self.sk.picker = Some(Picker {
                     kind,
+                    swap,
                     def: cur.or(orig).map_or(base, |c| c.def),
                     defs,
                     query: String::new(),
@@ -358,7 +385,17 @@ impl App {
                     (SkMsg::Apply, Some((def, paint))) => Some(Chosen { def, paint, seed: p.seed.parse().unwrap_or(0), wear: p.wear }),
                     _ => None,
                 };
-                self.set_choice(p.kind, chosen);
+                match (p.swap, chosen) {
+                    (Some(s), Some(c)) => {
+                        self.sk.choice.csgo.insert(looks::key(&s), c);
+                        self.sk_save();
+                    }
+                    (Some(s), None) => {
+                        self.sk.choice.csgo.remove(&looks::key(&s));
+                        self.sk_save();
+                    }
+                    (None, c) => self.set_choice(p.kind, c),
+                }
                 return Task::batch(self.sk_want_imgs());
             }
             SkMsg::Close => self.sk.picker = None,
@@ -389,7 +426,16 @@ impl App {
                 }
                 self.sk_recount();
             }
-            SkMsg::Reset(kind) => self.set_choice(kind, None),
+            SkMsg::Reset(kind) => {
+                self.set_choice(kind, None);
+                return Task::batch(self.sk_want_imgs());
+            }
+            SkMsg::SwapReset(kind) => {
+                if let Some(c) = self.current(kind).or(self.orig_of(kind)) {
+                    self.sk.choice.csgo.remove(&looks::key(&c));
+                    self.sk_save();
+                }
+            }
         }
         Task::none()
     }
@@ -479,6 +525,22 @@ impl App {
             info = info.push(text(t).size(11.5).color(col(DIM)));
         }
         let mut btns = row![].spacing(6).align_y(iced::Alignment::Center);
+        if let Some(c) = shown.filter(|c| self.tab == crate::tab::CSGO && !looks::exists(c.def, c.paint)) {
+            let own = self.sk.choice.csgo.contains_key(&looks::key(&c));
+            let r = looks::shown(&c, &self.sk.choice);
+            let name = match cat.find(r.def, r.paint) {
+                Some(s) if r.def != c.def => s.name.clone(),
+                Some(s) => s.short.clone(),
+                None => t!("default finish").into(),
+            };
+            info = info.push(text(t!("CS:GO doesn't have this skin, there it will be: {name}", name)).size(11.5).color(col(WARN)));
+            if c.def != 31 {
+                if own {
+                    btns = btns.push(self.sk_chip(H::Sk(HV_ROW + n * 4 + 3), t!("Closest one"), true, Msg::Skin(SkMsg::SwapReset(kind))));
+                }
+                btns = btns.push(self.sk_chip(H::Sk(HV_ROW + n * 4 + 2), t!("Another one for CS:GO"), true, Msg::Skin(SkMsg::Swap(kind))));
+            }
+        }
         if chosen.is_some() {
             btns = btns.push(self.sk_chip(H::Sk(HV_ROW + n * 4), "↺", true, Msg::Skin(SkMsg::Reset(kind))));
         }
@@ -528,10 +590,23 @@ impl App {
             }
             body = body.push(all);
         }
+        let body = self.sk_items(body, targets.is_empty());
+        self.card(t!("Skins"), sum, body, Length::Fill)
+    }
+
+    /// The same list on the CS:GO tab
+    pub(crate) fn skins_csgo(&self) -> Element<'_, Msg> {
+        let sum = if self.sk.total == 0 { t!("as in demo").to_string() } else { t!("replaced: {n}", n = self.sk.total) };
+        let intro = text(t!("The skins are the same in both games, the knife and gloves too. If CS:GO doesn't have one, the closest skin takes its place.")).size(12.5).color(col(DIM));
+        self.card(t!("Skins"), sum, self.sk_items(column![intro].spacing(12), false), Length::Fill)
+    }
+
+    /// Weapons, knife and gloves of the picked moments, one row each
+    fn sk_items<'a>(&'a self, mut body: iced::widget::Column<'a, Msg>, nothing: bool) -> iced::widget::Column<'a, Msg> {
         let busy = self.sk.scanning.is_some();
         match (self.sk_scan(), &self.sk.cat) {
             _ if busy => body = body.push(status(t!("Parsing the demo: looking for weapons in the clips..."))),
-            (None, _) if targets.is_empty() => body = body.push(text(t!("No moments are picked: nothing to look for weapons in.")).size(12.5).color(col(WARN))),
+            (None, _) if nothing => body = body.push(text(t!("No moments are picked: nothing to look for weapons in.")).size(12.5).color(col(WARN))),
             (None, _) => {
                 if let Some(e) = &self.sk.err {
                     body = body.push(text(e.clone()).font(MONO).size(12).color(col(0xff6b81)));
@@ -582,7 +657,7 @@ impl App {
                 body = body.push(self.item_row(n, cat, label, Kind::Gloves, off, None));
             }
         }
-        self.card(t!("Skins"), sum, body, Length::Fill)
+        body
     }
 
     /// Skin picker over the whole window
@@ -591,6 +666,7 @@ impl App {
         let cat = self.sk.cat.as_ref()?;
         let orig = self.orig_of(p.kind);
         let title = match p.kind {
+            _ if p.swap.is_some() => t!("In CS:GO instead of {name}", name = p.swap.and_then(|s| cat.find(s.def, s.paint)).map_or("", |s| s.short.as_str())),
             Kind::Knife => t!("Knife").to_string(),
             Kind::Gloves => cat.name(p.def).unwrap_or(t!("Gloves")).to_string(),
             Kind::Weapon(d) => cat.name(d).unwrap_or(t!("Weapon")).to_string(),
@@ -681,7 +757,7 @@ impl App {
             ]
             .spacing(6)
             .width(Length::Fill),
-            self.ghost_btn(H::Sk(HV_KEEP), t!("Keep as in demo").into(), Msg::Skin(SkMsg::Keep)),
+            self.ghost_btn(H::Sk(HV_KEEP), if p.swap.is_some() { t!("Closest one") } else { t!("Keep as in demo") }.into(), Msg::Skin(SkMsg::Keep)),
             self.go_btn(H::Sk(HV_APPLY), t!("Apply").into(), p.sel.is_some(), Msg::Skin(SkMsg::Apply)),
         ]
         .spacing(18)
@@ -700,6 +776,34 @@ impl App {
             .on_press(Msg::Skin(SkMsg::Close));
         let front = container(self.pop(0, opaque(boxed), Vector::new(0.0, 18.0))).width(Length::Fill).height(Length::Fill).center_x(Length::Fill).center_y(Length::Fill).padding(24);
         Some(iced::widget::stack![back, front].into())
+    }
+}
+
+#[cfg(test)]
+impl App {
+    /// A parsed demo with these items, for the pictures of the CS:GO tab. `pictures`: with the catalog and its images
+    pub(crate) fn sk_test(&mut self, scan: Scan, pictures: bool) {
+        let Some((.., k, rk, _)) = self.sk_keys() else { panic!("no moment is picked") };
+        self.sk.key = k;
+        self.sk.scans.insert(rk, scan);
+        self.sk.cat = Some(Arc::new(if pictures { skincat::load().unwrap() } else { Catalog::default() }));
+        if pictures {
+            for u in self.sk_test_urls() {
+                self.sk.imgs.insert(u.clone(), skincat::image(&u).map(image::Handle::from_path));
+            }
+        }
+    }
+
+    fn sk_test_urls(&mut self) -> Vec<String> {
+        let _ = self.sk_want_imgs();
+        self.sk.imgs.iter().filter(|(_, h)| h.is_none()).map(|(u, _)| u.clone()).take(60).collect()
+    }
+
+    pub(crate) fn sk_test_open(&mut self, m: SkMsg) {
+        let _ = self.skin_update(m);
+        for u in self.sk_test_urls() {
+            self.sk.imgs.insert(u.clone(), skincat::image(&u).map(image::Handle::from_path));
+        }
     }
 }
 
