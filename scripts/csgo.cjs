@@ -44,8 +44,9 @@ const HIT = { generic: 0, head: 1, chest: 2, stomach: 3, left_arm: 4, right_arm:
 // ---- ticks (one extra on both sides for velocities, and what the camera sees at the start: it is LAG ticks late)
 const LAG = 2, DUCK = 'CCSPlayerPawn.CCSPlayer_MovementServices.m_flDuckViewOffset';
 const LEFT = 'CCSPlayerPawn.m_bLeftHanded', FOV = 'CCSPlayerPawn.CCSPlayer_CameraServices.m_iFOV';
+const PHASE = 'CCSGameRulesProxy.CCSGameRules.m_gamePhase';
 const PROPS = ['X', 'Y', 'Z', 'pitch', 'yaw', 'is_alive', 'team_num', 'duck_amount', 'is_scoped', 'is_walking', 'is_in_reload', 'is_defusing', 'move_type', 'health', 'item_def_idx', 'CCSPlayerPawn.m_fFlags', 'inventory_as_ids',
-  'game_time', 'balance', LEFT, FOV, DUCK];
+  'game_time', 'balance', LEFT, FOV, DUCK, PHASE];
 const ticks = []; for (let t = Math.max(0, FROM - LAG); t <= TO; t++) ticks.push(t);
 const rows = P.parseTicks(demo, PROPS, ticks);
 const pl = new Map();
@@ -270,8 +271,11 @@ const slot = P.parsePlayerInfo(demo).findIndex((p) => String(p.steamid) === pov)
 const timed = own.find((r) => r.game_time != null);
 if (!slot || !timed) fail('the player is not in this part of the demo');
 const kills = evs('player_death').filter((e) => inR(e) && String(e.attacker_steamid) === pov && String(e.user_steamid) !== pov);
+// the match is over: half a second later CS2 leaves the player and shows the winners
+const over = own.find((r) => r.tick >= FROM && r[PHASE] === 5);
 write('cs2.json', JSON.stringify({
   slot,
+  over: over ? over.tick : null,
   offset: Math.round((timed.game_time - timed.tick / RATE) * RATE) / RATE,
   crosshair: at0.find((r) => String(r.steamid) === pov)?.crosshair_code || '',
   kills: kills.map((e) => ({ tick: e.tick, victim: e.user_name, weapon: e.weapon, headshot: !!e.headshot })),

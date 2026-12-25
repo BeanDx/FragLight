@@ -289,6 +289,11 @@ pub struct Game {
     pub bare: bool,
     /// frames per second of the video
     pub fps: usize,
+    /// tick at which the match of the demo is over
+    pub over: Option<i64>,
+    /// the winners were on the screen. They stay there after a jump back in the demo, until it is opened again
+    pub ended: bool,
+    demo: String,
     pid: u32,
     con: Option<TcpStream>,
     log: Arc<Mutex<Vec<u8>>>,
@@ -310,7 +315,7 @@ impl Game {
             cfg,
             cs2: s.cs2.clone(),
             started: SystemTime::now(),
-            raw: PathBuf::new(), bare: false, fps: super::FPS as usize,
+            raw: PathBuf::new(), bare: false, fps: super::FPS as usize, over: None, ended: false, demo: s.demo.replace('\\', "/"),
             pid: 0,
             con: None,
             log: Default::default(),
@@ -322,7 +327,7 @@ impl Game {
         // from here on dropping `g` closes the game and puts everything back
         if s.hq { high_settings()?; }
         let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
-        let demo = s.demo.replace('\\', "/");
+        let demo = g.demo.clone();
         let line = format!(
             "-steam -insecure -novid -console -windowed -noborder -width {} -height {} -netconport {port} +playdemo \"{demo}\"",
             s.width, s.height
@@ -344,8 +349,20 @@ impl Game {
         g.screen.game(g.pid);
         g.connect(port)?;
         on(1);
-        g.load(&demo)?;
+        g.load(&demo, 0)?;
         Ok(g)
+    }
+
+    /// Opens the demo again in the running game
+    pub fn again(&mut self) -> Result<(), String> {
+        let t = Instant::now();
+        let (demo, mark) = (self.demo.clone(), self.mark());
+        self.ask(&format!("playdemo \"{demo}\""), 100)?;
+        self.load(&demo, mark)?;
+        self.run("again", &["sv_cheats 1".into(), "demo_pause".into()])?;
+        self.ended = false;
+        log::info!("cs2: demo opened again in {:.1} s", t.elapsed().as_secs_f64());
+        Ok(())
     }
 
     fn alive(&self) -> Result<(), String> {
@@ -373,10 +390,11 @@ impl Game {
         Ok(())
     }
 
-    fn load(&mut self, demo: &str) -> Result<(), String> {
+    /// Waits for the demo that was opened after `mark`
+    fn load(&mut self, demo: &str, mark: usize) -> Result<(), String> {
         for (n, v) in &CVARS[..2] { self.ask(&format!("{n} {v}"), 100)?; }
         let (mut t, mut again) = (Instant::now(), 0);
-        while !loaded(&self.since(0)) {
+        while !loaded(&self.since(mark)) {
             // the game knows the length of the demo long before the map is there
             let opened = self.ask("demo_info", 500)?.contains("playback_ticks");
             self.alive()?;

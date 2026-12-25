@@ -5,10 +5,12 @@
 use crate::music::Track;
 use crate::skincat::Choice;
 pub use clipforge_transition::Style;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use timing::{Cut, Moment, Turns};
 
 pub mod beat;
@@ -44,6 +46,10 @@ const NEED_GB: (f64, f64) = (6.0, 4.0);
 /// 960x720), depth and layers up to 4 GB more, and the unfinished ones are there twice as well: double, not measured
 const NEED_GB_BOTH: f64 = 20.0;
 
+/// Seconds of work: for every step, then for a second of the clip in CS2, for one that is seen there, for the pictures
+/// and the HUD of one that is seen in CS:GO, and for the video. Only the shares of the progress bar come from it
+const COST: (f64, f64, f64, f64, f64, f64) = (8.0, 1.2, 3.0, 4.0, 1.0, 0.5);
+
 /// Maps that exist in both games. `same` is false where the CS2 version differs a lot
 pub const MAPS: [(&str, &str, bool); 9] = [
     ("de_dust2", "Dust2", true),
@@ -57,68 +63,98 @@ pub const MAPS: [(&str, &str, bool); 9] = [
     ("de_train", "Train", false),
 ];
 
-/// Longest pause between two kills of one clip, seconds
-const PAUSE: f64 = 8.0;
+/// What is recorded in one go: a picked moment, or a part of it between two dead times
+#[derive(Debug, Clone, PartialEq)]
+struct Piece {
+    /// number of the moment, and of the first kill of this part in it
+    moment: usize,
+    first: usize,
+    /// ticks, as all of these
+    kills: Vec<i64>,
+    from: i64,
+    to: i64,
+}
 
-/// Kills of a round that belong together, as ranges of `ticks` (sorted): a long pause starts a new part
-pub fn parts(ticks: &[i64]) -> Vec<std::ops::Range<usize>> {
-    let mut v: Vec<std::ops::Range<usize>> = Vec::new();
-    for i in 0..ticks.len() {
-        match v.last_mut() {
-            Some(p) if (ticks[i] - ticks[i - 1]) as f64 <= PAUSE * crate::demo::TICKRATE => p.end = i + 1,
-            _ => v.push(i..i + 1),
-        }
+impl Piece {
+    fn secs(&self) -> f64 {
+        (self.to - self.from) as f64 / crate::demo::TICKRATE
     }
-    v
+
+    /// In frames, without a death
+    fn plan(&self) -> Moment {
+        let frames = |t: i64| t as f64 / crate::demo::TICKRATE * FPS as f64;
+        Moment { kills: self.kills.iter().map(|t| frames(t - self.from)).collect(), frames: frames(self.to - self.from) as usize }
+    }
 }
 
-/// Length of the clip with these kills, seconds
-pub fn length(ticks: &[i64]) -> f64 {
-    let (Some(a), Some(b)) = (ticks.iter().min(), ticks.iter().max()) else { return 0.0 };
-    (b - a) as f64 / crate::demo::TICKRATE + BEFORE + AFTER
-}
-
-/// First and last tick of a clip, and its kills in frames from the start
-fn moment(ticks: &[i64]) -> Option<(i64, i64, Vec<f64>)> {
+/// The parts of the clip in their order, from the kill ticks of the picked moments. `cut`: without the dead time
+/// between kills that are far apart. None: a moment has no kills
+fn pieces(moments: &[Vec<i64>], cut: bool) -> Option<Vec<Piece>> {
     let tick = crate::demo::TICKRATE;
-    let from = (ticks.iter().min()? - (BEFORE * tick) as i64).max(1);
-    let to = ticks.iter().max()? + (AFTER * tick) as i64;
-    Some((from, to, ticks.iter().map(|t| (t - from) as f64 / tick * FPS as f64).collect()))
+    let mut all = Vec::new();
+    for (moment, kills) in moments.iter().enumerate() {
+        let mut from = (kills.iter().min()? - (BEFORE * tick) as i64).max(1);
+        let to = kills.iter().max()? + (AFTER * tick) as i64;
+        let mut first = 0;
+        for (i, k) in kills.windows(2).enumerate().filter(|_| cut) {
+            let Some((end, next)) = crate::clip::dead_time(k[0], k[1]) else { continue };
+            all.push(Piece { moment, first, kills: kills[first..=i].to_vec(), from, to: end });
+            (first, from) = (i + 1, next);
+        }
+        all.push(Piece { moment, first, kills: kills[first..].to_vec(), from, to });
+    }
+    Some(all).filter(|v| !v.is_empty())
+}
+
+/// Length of a moment with these kills in the clip, seconds
+pub fn length(ticks: &[i64], cut: bool) -> f64 {
+    pieces(&[ticks.to_vec()], cut).map_or(0.0, |p| p.iter().map(Piece::secs).sum())
 }
 
 /// What the timing gets from the settings
-fn wish(moments: &[Vec<i64>], play: Play, freeze: bool, styles: &[Option<Style>], turns: &Turns) -> timing::Wish {
+fn wish(p: &[Piece], play: Play, freeze: bool, styles: &[Option<Style>], turns: &Turns) -> timing::Wish {
+    let moments = p.last().map_or(0, |p| p.moment + 1);
+    let turns = match turns {
+        // one for every moment, not for every part
+        Turns::Auto if p.len() > moments => Turns::Count(moments),
+        Turns::Kills(v) => {
+            let own = |(m, k): &timing::At| {
+                let here = |p: &Piece| Some(k.checked_sub(p.first)?).filter(|k| p.moment == *m && *k < p.kills.len());
+                p.iter().enumerate().find_map(|(i, p)| Some((i, here(p)?)))
+            };
+            Turns::Kills(v.iter().filter_map(own).collect())
+        }
+        t => t.clone(),
+    };
     // the same moment gets the same transitions, another one gets others
-    timing::Wish { play, freeze, turns: turns.clone(), styles: styles.to_vec(), seed: moments.iter().flatten().min().map_or(0, |t| *t as u64) }
+    timing::Wish { play, freeze, turns, styles: styles.to_vec(), seed: p.iter().flat_map(|p| &p.kills).min().map_or(0, |t| *t as u64) }
 }
 
-/// The moments in frames as long as they are without a death
-fn asked(moments: &[Vec<i64>]) -> Option<Vec<Moment>> {
-    let one = |t: &Vec<i64>| moment(t).map(|(from, to, kills)| Moment { kills, frames: ((to - from) as f64 / crate::demo::TICKRATE * FPS as f64) as usize });
-    moments.iter().map(one).collect::<Option<Vec<_>>>().filter(|v| !v.is_empty())
+/// The parts of a clip as they are without a death, and the plan of its switches
+fn outlook(moments: &[Vec<i64>], turns: &Turns, c: &Cfg) -> Option<(Vec<Piece>, Vec<Moment>, Option<Vec<Cut>>)> {
+    let p = pieces(moments, c.cut_gaps)?;
+    let m: Vec<Moment> = p.iter().map(Piece::plan).collect();
+    let cuts = (c.mode != Mode::Csgo).then(|| timing::plan(&m, &wish(&p, c.play, c.freeze, &c.styles, turns))).flatten();
+    Some((p, m, cuts))
 }
 
 /// The kills on which the clip changes the game, for showing them before the render. `true`: over before that kill
 pub fn chain(moments: &[Vec<i64>], turns: &Turns, c: &Cfg) -> Vec<(timing::At, bool)> {
-    let Some(m) = asked(moments).filter(|_| c.mode != Mode::Csgo) else { return Vec::new() };
-    timing::plan(&m, &wish(moments, c.play, c.freeze, &c.styles, turns)).map_or(Vec::new(), |cuts| timing::chain(&m, &cuts))
+    let Some((p, m, Some(cuts))) = outlook(moments, turns, c) else { return Vec::new() };
+    timing::chain(&m, &cuts).into_iter().map(|((i, k), before)| ((p[i].moment, p[i].first + k), before)).collect()
 }
 
 /// The transitions of these switches, as the render will make them
 pub fn looks_of(moments: &[Vec<i64>], turns: &Turns, c: &Cfg) -> Vec<Style> {
-    let Some(m) = asked(moments).filter(|_| c.mode != Mode::Csgo) else { return Vec::new() };
-    let cuts = timing::plan(&m, &wish(moments, c.play, c.freeze, &c.styles, turns)).unwrap_or_default();
+    let Some((_, _, Some(cuts))) = outlook(moments, turns, c) else { return Vec::new() };
     cuts.iter().flat_map(|c| &c.switches).map(|s| s.style).collect()
 }
 
 /// The track with a shot on every kill as it will be in the clip, for listening before the render. The render may
 /// differ when the player dies right after the last kill: the clip is shorter then
 pub fn preview(moments: &[Vec<i64>], turns: &Turns, c: &Cfg, pcm: &[i16], rhythm: &crate::music::analysis::Analysis) -> Result<(Vec<i16>, beat::Beats), String> {
-    let m = asked(moments).ok_or(t!("there are no kills in this moment"))?;
-    let mut cuts = vec![Cut::default(); m.len()];
-    if c.mode != Mode::Csgo {
-        cuts = timing::plan(&m, &wish(moments, c.play, c.freeze, &c.styles, turns)).unwrap_or(cuts);
-    }
+    let (_, m, cuts) = outlook(moments, turns, c).ok_or(t!("there are no kills in this moment"))?;
+    let cuts = cuts.unwrap_or(vec![Cut::default(); m.len()]);
     let (all, mut cut) = timing::whole(&m, &cuts);
     Ok(beat::preview(pcm, rhythm, &all.kills, all.frames, &mut cut, c.music_vol))
 }
@@ -247,6 +283,8 @@ pub struct Job {
     pub map: String,
     /// kill ticks of every moment of the clip, in their order
     pub moments: Vec<Vec<i64>>,
+    /// the dead time between kills that are far apart is left out
+    pub cut_gaps: bool,
     pub mode: Mode,
     /// recorded picture, one of SIZES
     pub size: (u32, u32),
@@ -280,6 +318,8 @@ pub struct Job {
 pub enum Ev {
     /// number of the moment that is recorded now, from 0, and of all
     Moment(usize, usize),
+    /// what the next progress is about, as a part of the whole render: from and to, percent
+    Share(f32, f32),
     Progress(&'static str, u64, u64),
     Warning(String),
 }
@@ -305,10 +345,11 @@ pub fn work_root() -> PathBuf {
     })
 }
 
-/// Free space that a moment of `secs` needs for its frames, GB. `both`: both games record all of it
-fn space((w, h): (u32, u32), secs: f64, times: usize, both: bool) -> f64 {
+/// Free space that `secs` of the clip need for their frames, GB. `both`: both games record all of it, `switch`: the
+/// games change in it
+fn space((w, h): (u32, u32), secs: f64, times: usize, both: bool, switch: bool) -> f64 {
     let parts = secs / 15.0;
-    let gb = if both { NEED_GB_BOTH * parts } else { NEED_GB.0 + NEED_GB.1 * parts };
+    let gb = if both { NEED_GB_BOTH * parts } else { NEED_GB.0 * switch as u8 as f64 + NEED_GB.1 * parts };
     (gb * (w * h) as f64 / (1440.0 * 1080.0) * times as f64).max(1.0)
 }
 
@@ -326,8 +367,45 @@ pub fn render(j: Job, on: &(dyn Fn(Ev) + Sync)) -> Result<String, String> {
     res
 }
 
-/// A moment on its way into the clip
+/// Parts of the clip whose frames fit on the disk together, `gb` is what each of them needs: they are recorded in one go
+fn batches(order: &[usize], gb: &[f64], free: f64) -> Vec<Vec<usize>> {
+    let mut all: Vec<Vec<usize>> = Vec::new();
+    let mut sum = f64::MAX;
+    for &i in order {
+        sum += gb[i];
+        match all.last_mut().filter(|_| sum <= free) {
+            Some(b) => b.push(i),
+            None => {
+                all.push(vec![i]);
+                sum = gb[i];
+            }
+        }
+    }
+    all
+}
+
+/// Steps of a render, the number is that of the part. The files of all parts of a batch count together
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Work {
+    Cs2(usize),
+    Picture(usize),
+    Hud(usize),
+    Join(usize),
+}
+
+/// From where to where a step goes, percent of the whole render
+fn share(steps: &[(Work, f64)], w: Work) -> (f32, f32) {
+    let all: f64 = steps.iter().map(|s| s.1).sum::<f64>().max(1.0);
+    let i = steps.iter().position(|s| s.0 == w).unwrap_or(steps.len());
+    let from: f64 = steps[..i].iter().map(|s| s.1).sum();
+    let at = |v: f64| (4.0 + 95.0 * v / all) as f32;
+    (at(from), at(from + steps.get(i).map_or(0.0, |s| s.1)))
+}
+
+/// A part on its way into the clip
 struct Part {
+    /// number of the picked moment
+    moment: usize,
     from: i64,
     to: i64,
     /// its last tick without a death
@@ -345,7 +423,7 @@ fn size_of(dir: &std::path::Path) -> u64 {
     }).sum()
 }
 
-/// What an unfinished render left of the moments that start at these ticks: everything else goes
+/// What an unfinished render left of the parts that start at these ticks: everything else goes
 fn tidy(dir: &std::path::Path, starts: &[i64]) {
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
         let (path, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
@@ -374,7 +452,7 @@ fn run(j: Job, on: &(dyn Fn(Ev) + Sync)) -> Result<String, String> {
     }
     install::update(&j.csgo);
     screen::begin();
-    let early = asked(&j.moments).ok_or(t!("there are no kills in this moment"))?;
+    let all = pieces(&j.moments, j.cut_gaps).ok_or(t!("there are no kills in this moment"))?;
     let tick = crate::demo::TICKRATE;
 
     let ffmpeg = crate::ffmpeg::find(&j.hlae).ok_or(t!("no ffmpeg: set up HLAE in Settings"))?;
@@ -393,52 +471,57 @@ fn run(j: Job, on: &(dyn Fn(Ev) + Sync)) -> Result<String, String> {
     // a test goes on with the recording of CS2 that is there
     let resume = cfg!(test) && std::env::var_os("CSGO_RESUME").is_some();
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let starts: Vec<i64> = j.moments.iter().filter_map(|t| moment(t)).map(|m| m.0).collect();
+    let starts: Vec<i64> = all.iter().map(|p| p.from).collect();
     tidy(&dir, &starts);
     let (width, height) = j.size;
     let fps = if RATES.contains(&j.fps) { j.fps } else { FPS };
     let times = (fps / FPS) as usize;
-    let wish = wish(&j.moments, j.play, j.freeze, &j.styles, &j.turns);
-    let planned = if mode == Mode::Csgo { None } else { timing::plan(&early, &wish) };
-    // the frames of a moment are gone before the next one is recorded
-    let need = early.iter().enumerate().map(|(i, m)| {
-        let both = mode != Mode::Csgo && (j.play != Play::One || planned.as_ref().is_some_and(|p| p[i].switches.len() > 1));
-        space((width, height), m.frames as f64 / FPS as f64, times, both)
-    }).fold(0.0, f64::max);
+    // at least one part has to fit, see `batches`
+    let need = all.iter().map(|p| space((width, height), p.secs(), times, mode != Mode::Csgo && j.play != Play::One, mode != Mode::Csgo)).fold(0.0, f64::max);
     // the frames that are there already are a part of it
     let kept = size_of(&dir) as f64 / 1e9;
     if let Some(free) = crate::system::free_bytes(&dir).map(|b| b as f64 / 1e9 + kept).filter(|f| *f < need) {
         return Err(t!("the clip needs about {need} GB for its frames, only {free} GB is free", need = need.ceil(), free = format!("{free:.1}")));
     }
     on(Ev::Progress("export", 0, 0));
-    let several = j.moments.len() > 1;
-    let mut parts = Vec::new();
-    for (i, ticks) in j.moments.iter().enumerate() {
-        let (from, end, kills) = moment(ticks).ok_or(t!("there are no kills in this moment"))?;
-        let mut to = end;
-        let dir = dir.join(from.to_string());
+    // reading the demo takes seconds and a lot of memory: a few at a time
+    let ready = AtomicU64::new(0);
+    let export = |p: &Piece| -> Result<Option<i64>, String> {
+        stopped()?;
+        let dir = dir.join(p.from.to_string());
         let data = dir.join("data").display().to_string();
         let scan = {
-            let (demo, id, range) = (j.demo.clone(), j.steamid.clone(), (from as u32, end as u32));
+            let (demo, id, range) = (j.demo.clone(), j.steamid.clone(), (p.from as u32, p.to as u32));
             std::thread::spawn(move || crate::skins::scan_items(demo, id, vec![range]))
         };
-        let said = crate::node::run("csgo.cjs", &[&j.demo, &j.steamid, &from.to_string(), &to.to_string(), &data])?;
+        let said = crate::node::run("csgo.cjs", &[&j.demo, &j.steamid, &p.from.to_string(), &p.to.to_string(), &data])?;
         let scan = scan.join().map_err(|_| t!("could not read the skins of the demo"))??;
         looks::write(&dir.join("data"), &scan, &j.skins)?;
-        stopped()?;
+        on(Ev::Progress("export", ready.fetch_add(1, Ordering::SeqCst) + 1, all.len() as u64));
+        Ok(serde_json::from_str::<serde_json::Value>(said.trim()).ok().and_then(|v| v["death"].as_i64()))
+    };
+    let readers = rayon::ThreadPoolBuilder::new().num_threads(3).build().map_err(|e| e.to_string())?;
+    let deaths: Vec<Option<i64>> = readers.install(|| all.par_iter().map(export).collect::<Result<_, String>>())?;
+    stopped()?;
+    let rounds = j.moments.len();
+    let (mut parts, mut used, mut dead) = (Vec::new(), Vec::new(), None);
+    for (p, death) in all.into_iter().zip(deaths) {
+        // nothing to see after the player's death, only a grenade may still kill
+        if dead == Some(p.moment) { continue; }
         // a dead player has no view of their own, so the clip ends right before the death
-        if let Some(d) = serde_json::from_str::<serde_json::Value>(said.trim()).ok().and_then(|v| v["death"].as_i64()) {
-            to = to.min(d - DEATH);
+        let to = death.map_or(p.to, |d| p.to.min(d - DEATH));
+        if death.is_some() { dead = Some(p.moment); }
+        let frames = ((to - p.from).max(0) as f64 / tick * FPS as f64) as usize;
+        let kills: Vec<f64> = p.plan().kills.into_iter().filter(|k| *k < frames as f64).collect();
+        if kills.is_empty() && p.first > 0 { continue; }
+        if rounds > 1 && kills.is_empty() {
+            return Err(t!("moment {n} is too short: the player dies before the kill", n = p.moment + 1));
         }
-        let frames = ((to - from).max(0) as f64 / tick * FPS as f64) as usize;
-        // a grenade can still kill after the player's death
-        let kills: Vec<f64> = kills.into_iter().filter(|k| *k < frames as f64).collect();
-        if several && kills.is_empty() {
-            return Err(t!("moment {n} is too short: the player dies before the kill", n = i + 1));
-        }
-        parts.push(Part { from, to, end, dir, plan: Moment { kills, frames } });
-        on(Ev::Progress("export", i as u64 + 1, j.moments.len() as u64));
+        parts.push(Part { moment: p.moment, from: p.from, to, end: p.to, dir: dir.join(p.from.to_string()), plan: Moment { kills, frames } });
+        used.push(p);
     }
+    let several = parts.len() > 1;
+    let wish = wish(&used, j.play, j.freeze, &j.styles, &j.turns);
     let moments: Vec<Moment> = parts.iter().map(|p| p.plan.clone()).collect();
     let mut cuts = vec![Cut::default(); moments.len()];
     if mode != Mode::Csgo {
@@ -514,62 +597,124 @@ fn run(j: Job, on: &(dyn Fn(Ev) + Sync)) -> Result<String, String> {
     let out_dir = PathBuf::from(&j.out);
     fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
     let out = out_dir.join(format!("csgo_{}.mp4", crate::job::stamp()));
-    // CS2 first: from it CS:GO learns where the weapon is, also for a moment without CS2
+    // CS2 first: from it CS:GO learns where the weapon is, also for a part without CS2
     let mut order: Vec<usize> = (0..shots.len()).collect();
     order.sort_by_key(|i| shots[*i].mode == Mode::Csgo);
+    let with_cs2 = order[0];
     let piece = |i: usize| dir.join(format!("{}.mov", shots[i].from));
-    let one = |n: usize, i: usize| -> Result<(), String> {
-        let (s, cut) = (&shots[i], cuts[i].clone().finer(times));
-        on(Ev::Moment(n, shots.len()));
+    for (i, s) in shots.iter().enumerate() {
+        let cut = cuts[i].clone().finer(times);
         same_or_clean(&s.dir, &piece(i), &format!("{} {s:?} {cut:?} {:?} {} {}", env!("CARGO_PKG_VERSION"), j.skins, j.right_hand, j.music.is_some()))?;
-        if several && piece(i).exists() {
-            log::info!("csgo: moment {} is there already", i + 1);
-            return Ok(());
-        }
-        let recorded = s.dir.join(CS2_DONE);
-        if resume || recorded.exists() {
-            log::info!("the recording of CS2 is taken as it is");
-        } else if s.mode != Mode::Csgo {
-            cs2side::record(s, &|d, t| on(Ev::Progress("cs2", d, t)))?;
-            stopped()?;
-            fs::write(&recorded, "").map_err(|e| e.to_string())?;
-        } else {
-            cs2side::without_game(s)?;
-            for f in ["viewmodel.txt", "crosshair.json"] {
-                let (from, to) = (shots[order[0]].dir.join("data").join(f), s.dir.join("data").join(f));
-                if from.exists() && !to.exists() { let _ = fs::copy(from, to); }
-            }
-        }
-        if s.has(true) {
-            csgoside::record(s, &|d, t| on(Ev::Progress("csgo", d, t)))?;
-            stopped()?;
-        }
-        // a video counts once it has its name
-        let to = if several { s.dir.join("piece.mov") } else { out.clone() };
-        let game = if j.music.is_some() { GAME } else { 1.0 };
-        join(s, cut, music.filter(|_| !several), game, &j.hlae, &to, &|d, t| on(Ev::Progress("join", d, t)))?;
-        // room for the frames of the next one; the few files of its data are needed no more
-        if several {
-            fs::rename(&to, piece(i)).map_err(|e| format!("{}: {e}", to.display()))?;
-            if !(cfg!(test) && std::env::var_os("KEEP").is_some()) {
-                for d in ["cs2", "csgo"] { let _ = fs::remove_dir_all(s.dir.join(d)); }
-            }
-        }
-        Ok(())
+    }
+    order.retain(|i| !(several && piece(*i).exists()));
+    log::info!("csgo: {} of {} parts to record", order.len(), shots.len());
+    let secs = |i: usize| shots[i].frames as f64 / fps as f64;
+    // seconds of the clip in one of the games
+    let seen = |i: usize, csgo: bool| (0..shots[i].frames).filter(|k| shots[i].seen(csgo, *k)).count() as f64 / fps as f64;
+    let gb: Vec<f64> = (0..shots.len()).map(|i| space((width, height), secs(i), times, j.play == Play::Split || shots[i].windows.len() > 1, !shots[i].windows.is_empty())).collect();
+    let free = crate::system::free_bytes(&dir).map_or(f64::MAX, |b| b as f64 / 1e9);
+    let batches = batches(&order, &gb, free);
+    // about how long the steps take, from measured renders
+    let steps: Vec<(Work, f64)> = batches.iter().enumerate().flat_map(|(n, b)| {
+        let of = |f: &dyn Fn(usize) -> Option<(Work, f64)>| b.iter().filter_map(|i| f(*i)).collect::<Vec<_>>();
+        let games = |i: &usize| shots[*i].has(true);
+        let mut v = of(&|i| (shots[i].mode != Mode::Csgo).then(|| (Work::Cs2(i), COST.0 + COST.1 * secs(i) + COST.2 * seen(i, false))));
+        v.extend(of(&|i| games(&i).then(|| (Work::Picture(i), COST.0 + COST.3 * seen(i, true)))));
+        v.extend(of(&|i| games(&i).then(|| (Work::Hud(i), COST.0 + COST.4 * seen(i, true)))));
+        v.push((Work::Join(n), COST.0 + COST.5 * b.last().map_or(0.0, |i| secs(*i))));
+        v
+    }).collect();
+    let step = |w: Work, i: usize| {
+        let (from, to) = share(&steps, w);
+        on(Ev::Moment(parts[i].moment, rounds));
+        on(Ev::Share(from, to));
     };
-    // a moment that doesn't work out must not cost the others: they are recorded all the same and stay for the next try
-    let mut failed = Vec::new();
-    for (n, &i) in order.iter().enumerate() {
-        let Err(e) = one(n, i) else { continue };
-        stopped()?;
-        log::error!("csgo: moment {}: {e}", i + 1);
+    // a part that doesn't work out must not cost the others: they are recorded all the same and stay for the next try
+    let failed: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+    let fail = |i: usize, e: String| {
+        log::error!("csgo: part {}: {e}", i + 1);
         let _ = fs::remove_dir_all(shots[i].dir.join("csgo"));
         if crate::system::free_bytes(&dir).is_some_and(|b| (b as f64 / 1e9) < need) {
             let _ = fs::remove_file(shots[i].dir.join(CS2_DONE));
             let _ = fs::remove_dir_all(shots[i].dir.join("cs2"));
         }
-        failed.push(if several { t!("Moment {n}: {e}", n = i + 1, e) } else { e });
+        failed.lock().unwrap().push((i, e));
+    };
+    let keep = cfg!(test) && std::env::var_os("KEEP").is_some();
+    let game = if j.music.is_some() { GAME } else { 1.0 };
+    let video = |i: usize, on: Step| -> Result<(), String> {
+        let s = &shots[i];
+        // a video counts once it has its name
+        let to = if several { s.dir.join("piece.mov") } else { out.clone() };
+        join(s, cuts[i].clone().finer(times), music.filter(|_| !several), game, &j.hlae, &to, on)?;
+        // room for the frames of the next ones; the few files of its data are needed no more
+        if several {
+            fs::rename(&to, piece(i)).map_err(|e| format!("{}: {e}", to.display()))?;
+            for d in ["cs2", "csgo"] { if !keep { let _ = fs::remove_dir_all(s.dir.join(d)); } }
+        }
+        Ok(())
+    };
+    for (n, batch) in batches.iter().enumerate() {
+        let mut open = None;
+        for &i in batch {
+            let s = &shots[i];
+            stopped()?;
+            let recorded = s.dir.join(CS2_DONE);
+            let res = if resume || recorded.exists() {
+                log::info!("the recording of CS2 is taken as it is");
+                Ok(())
+            } else if s.mode != Mode::Csgo {
+                step(Work::Cs2(i), i);
+                cs2side::record(&mut open, s, &|d, t| on(Ev::Progress("cs2", d, t))).and_then(|_| fs::write(&recorded, "").map_err(|e| e.to_string()))
+            } else {
+                for f in ["viewmodel.txt", "crosshair.json"] {
+                    let (from, to) = (shots[with_cs2].dir.join("data").join(f), s.dir.join("data").join(f));
+                    if from.exists() && !to.exists() { let _ = fs::copy(from, to); }
+                }
+                cs2side::without_game(s)
+            };
+            stopped()?;
+            if let Err(e) = res { fail(i, e); }
+        }
+        if let Some(open) = open && let Err(e) = open.close() {
+            stopped()?;
+            log::warn!("cs2: {e}");
+        }
+
+        let lost = |i: &usize| failed.lock().unwrap().iter().any(|f| f.0 == *i);
+        let (games, only): (Vec<usize>, Vec<usize>) = batch.iter().filter(|i| !lost(i)).partition(|i| shots[**i].has(true));
+        let list: Vec<&Shot> = games.iter().map(|i| &shots[*i]).collect();
+        let frames = batch.iter().map(|i| shots[*i].frames as u64).sum::<u64>();
+        // the videos are made while the games record, only what is left behind that is shown
+        let (over, joined) = (AtomicBool::new(games.is_empty()), AtomicU64::new(0));
+        let finish = |i: usize, res: Result<(), String>| {
+            let mine = shots[i].frames as u64;
+            let shown = AtomicBool::new(false);
+            let progress = |d: u64, t: u64| {
+                if !over.load(Ordering::SeqCst) { return; }
+                if !shown.swap(true, Ordering::SeqCst) { step(Work::Join(n), i); }
+                on(Ev::Progress("join", (joined.load(Ordering::SeqCst) + mine * d.min(t) / t.max(1)).min(frames), frames));
+            };
+            let res = res.and_then(|_| stopped()).and_then(|_| video(i, &progress));
+            joined.fetch_add(mine, Ordering::SeqCst);
+            if let Err(e) = res && stopped().is_ok() { fail(i, e); }
+        };
+        std::thread::scope(|sc| {
+            sc.spawn(|| only.iter().for_each(|i| finish(*i, Ok(()))));
+            let last = Mutex::new(None);
+            let pass = |k: usize, picture: bool, d: u64| {
+                let w = if picture { Work::Picture(games[k]) } else { Work::Hud(games[k]) };
+                if last.lock().unwrap().replace(w) != Some(w) { step(w, games[k]); }
+                on(Ev::Progress("csgo", d, 100));
+            };
+            csgoside::record(&list, &pass, &|k, res| finish(games[k], res), &over)
+        })?;
+        stopped()?;
     }
+    let mut failed = failed.into_inner().unwrap();
+    failed.sort_by_key(|f| f.0);
+    let mut failed: Vec<String> = failed.into_iter().map(|(i, e)| if rounds > 1 { t!("Moment {n}: {e}", n = parts[i].moment + 1, e) } else { e }).collect();
+    failed.dedup();
     if !failed.is_empty() {
         return Err(format!("{}. {}", failed.join(". "), t!("What is recorded already is kept: start the same clip again and it goes on from there")));
     }
@@ -715,6 +860,8 @@ pub struct Cfg {
     pub fps: u32,
     pub hq: bool,
     pub blur: f32,
+    /// without the dead time between kills that are far apart
+    pub cut_gaps: bool,
     pub play: Play,
     pub freeze: bool,
     /// transitions of the switches in their order; None or missing: different ones
@@ -737,7 +884,7 @@ fn known_styles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Option<Sty
 
 impl Default for Cfg {
     fn default() -> Self {
-        Cfg { csgo: String::new(), work: String::new(), mode: Mode::ToCsgo, size: (1440, 1080), fps: FPS, hq: true, blur: 2.5, play: Play::One, freeze: false, styles: Vec::new(), music: None, music_vol: 0.7, right_hand: true }
+        Cfg { csgo: String::new(), work: String::new(), mode: Mode::ToCsgo, size: (1440, 1080), fps: FPS, hq: true, blur: 2.5, cut_gaps: true, play: Play::One, freeze: false, styles: Vec::new(), music: None, music_vol: 0.7, right_hand: true }
     }
 }
 
@@ -790,19 +937,55 @@ mod tests {
 
     #[test]
     fn space_for_the_frames() {
-        let gb = |secs, times, both| space((1440, 1080), secs, times, both).round();
+        let gb = |secs, times, both| space((1440, 1080), secs, times, both, true).round();
         assert_eq!((gb(15.0, 1, false), gb(15.0, 1, true)), (10.0, 20.0));
         // took 11
         assert_eq!((gb(65.6, 1, false), gb(65.6, 2, false)), (23.0, 47.0));
     }
 
     #[test]
-    fn long_pause_splits_a_round() {
-        let t = [130221, 130382, 130549, 130957, 132637];
-        assert_eq!(parts(&t), [0..4, 4..5]);
-        assert_eq!(parts(&t[..1]), [0..1]);
-        assert!(parts(&[]).is_empty());
-        assert!((length(&t[..3]) - 14.6).abs() < 0.1);
+    fn dead_time_is_left_out() {
+        let t = vec![130221, 130382, 130549, 130957, 132637];
+        let p = pieces(&[t.clone()], true).unwrap();
+        assert_eq!(p.iter().map(|p| (p.first, p.kills.len(), p.from, p.to)).collect::<Vec<_>>(), [(0, 4, 130221 - 384, 130957 + 192), (4, 1, 132637 - 320, 132637 + 224)]);
+        assert_eq!(pieces(&[t.clone()], false).unwrap().len(), 1);
+        // the cut is worth it only from 11 s on
+        assert_eq!(pieces(&[vec![1000, 1000 + 11 * 64 - 1]], true).unwrap().len(), 1);
+        assert!(pieces(&[vec![]], true).is_none() && pieces(&[], true).is_none());
+        assert!((length(&t[..3], true) - 14.6).abs() < 0.1);
+        assert!((length(&t, false) - length(&t, true) - (1680.0 - 512.0) / 64.0).abs() < 1e-9);
+        // the clip is as long as its parts, down to a frame each
+        let frames: usize = p.iter().map(|p| p.plan().frames).sum();
+        assert!((length(&t, true) * 60.0 - frames as f64).abs() < 2.0);
+    }
+
+    /// The switches of a round with dead time keep the numbers of the kills in the round
+    #[test]
+    fn switches_know_the_kills_of_the_round() {
+        let c = Cfg::default();
+        let round = |from: i64| vec![from, from + 300, from + 1500, from + 1800, from + 4000];
+        let m = [round(5000), round(20000)];
+        assert_eq!(pieces(&m, true).unwrap().len(), 6);
+        // one for every round, not for every part
+        assert_eq!((chain(&m, &Turns::Auto, &c).len(), chain(&m[..1], &Turns::Auto, &c).len()), (2, 1));
+        assert_eq!(looks_of(&m, &Turns::Auto, &c).len(), 2);
+        let on = [(0, 1), (0, 4), (1, 2)];
+        let got: Vec<timing::At> = chain(&m, &Turns::Kills(on.to_vec()), &c).into_iter().map(|k| k.0).collect();
+        assert_eq!(got, on);
+        let whole = Cfg { cut_gaps: false, ..c };
+        let got: Vec<timing::At> = chain(&m, &Turns::Kills(on.to_vec()), &whole).into_iter().map(|k| k.0).collect();
+        assert_eq!(got, on);
+    }
+
+    #[test]
+    fn parts_share_the_disk_and_the_progress() {
+        assert_eq!(batches(&[0, 2, 1], &[10.0, 10.0, 25.0], 40.0), [vec![0, 2], vec![1]]);
+        assert_eq!(batches(&[0, 1], &[90.0, 1.0], 40.0), [vec![0], vec![1]]);
+        assert_eq!(batches(&[0, 1], &[9.0, 1.0], f64::MAX), [vec![0, 1]]);
+        assert!(batches(&[], &[], 1.0).is_empty());
+        let steps = [(Work::Cs2(1), 30.0), (Work::Picture(1), 50.0), (Work::Join(0), 20.0)];
+        assert_eq!((share(&steps, Work::Cs2(1)).0, share(&steps, Work::Join(0)).1), (4.0, 99.0));
+        assert_eq!(share(&steps, Work::Cs2(1)).1, share(&steps, Work::Picture(1)).0);
     }
 
     /// Only the last step, from recordings that are already there: CSGO_DIR=<folder with cs2, csgo, data>
@@ -931,12 +1114,19 @@ mod tests {
 
     /// The whole render in both games, the same call as the button on the CS:GO tab. Takes minutes:
     /// CSGO_DEMO=<dem> CSGO_PLAYER=<steamid> CSGO_KILLS=<tick,tick/tick of the next moment> CSGO_MAP=<map> CSGO_OUT=<folder>
-    /// (CSGO_HQ=1, CSGO_FPS=120, CSGO_BLUR=2.5, CSGO_MODE=toCs2|csgo, CSGO_SIZE=1920x1080, CSGO_SKINS=<json of skincat::Choice>, CSGO_HAND=demo, and what
+    /// (CSGO_WHOLE=1: with the dead time, CSGO_HQ=1, CSGO_FPS=120, CSGO_BLUR=2.5, CSGO_MODE=toCs2|csgo, CSGO_SIZE=1920x1080, CSGO_SKINS=<json of skincat::Choice>, CSGO_HAND=demo, and what
     /// `wished` and `track` take; CSGO_SAVED=1: all but the moment as it is chosen in the app,
     /// CSGO_RESUME=1: with the CS2 frames that KEEP=1 or a failed run left) cargo test -p clipforge-core whole_clip -- --ignored --nocapture
     #[test]
     #[ignore]
     fn whole_clip() {
+        struct Print;
+        impl log::Log for Print {
+            fn enabled(&self, m: &log::Metadata) -> bool { m.level() <= log::Level::Info && m.target().contains("csgo") }
+            fn log(&self, r: &log::Record) { if self.enabled(r.metadata()) { println!("{}: {}", r.level(), r.args()); } }
+            fn flush(&self) {}
+        }
+        let _ = log::set_logger(&Print).map(|_| log::set_max_level(log::LevelFilter::Info));
         let v = var;
         let paths = crate::settings::load().paths;
         let w = wished();
@@ -945,6 +1135,7 @@ mod tests {
             steamid: v("CSGO_PLAYER"),
             map: v("CSGO_MAP"),
             moments: v("CSGO_KILLS").split('/').map(|m| m.split(',').filter_map(|t| t.parse().ok()).collect()).collect(),
+            cut_gaps: v("CSGO_WHOLE") != "1",
             turns: w.turns,
             mode: word("CSGO_MODE").unwrap_or_default(),
             play: w.play,
@@ -966,7 +1157,7 @@ mod tests {
         let job = if v("CSGO_SAVED") == "1" {
             let c = load_cfg();
             Job {
-                mode: c.mode, play: c.play, freeze: c.freeze, styles: c.styles, music: c.music, music_vol: c.music_vol, size: c.size, fps: c.fps, hq: c.hq,
+                mode: c.mode, play: c.play, freeze: c.freeze, styles: c.styles, music: c.music, music_vol: c.music_vol, size: c.size, fps: c.fps, hq: c.hq, cut_gaps: c.cut_gaps,
                 blur: c.blur, right_hand: c.right_hand, csgo: c.csgo, skins: crate::skincat::choice(&job.demo, &job.steamid), out: paths.out,
                 ..job
             }
@@ -982,6 +1173,7 @@ mod tests {
                 }
             }
             Ev::Moment(i, n) => println!("{:6.1} s  moment {} of {n}", t.elapsed().as_secs_f32(), i + 1),
+            Ev::Share(from, to) => println!("{:6.1} s  {from:.0}..{to:.0}%", t.elapsed().as_secs_f32()),
             Ev::Warning(w) => println!("{:6.1} s  warning: {w}", t.elapsed().as_secs_f32()),
         });
         println!("{:6.1} s  {res:?}", t.elapsed().as_secs_f32());

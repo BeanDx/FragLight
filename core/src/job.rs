@@ -5,7 +5,7 @@
 // "FragLight HUD" and key frames are drawn by hud.rs; the spawn fly-around ("post-round reaction") is an
 // HLAE camera path built from the player's position (cine.cjs). Clips can come from several demos (a reel,
 // reel.rs), each with its own player, roster and skins, all recorded in one CS2 session. The only music so far is the Pixel world tracks (rec/pixel.rs).
-use crate::clip::{ClipSettings, GAP};
+use crate::clip::{ClipSettings, dead_time};
 use crate::demo::{Clip, Hurt, Member, Parsed};
 use crate::rec::host::Sink;
 use crate::skincat::Choice;
@@ -113,22 +113,10 @@ struct Part {
 
 /// "Cut gaps": a moment is split into pieces and the middle between distant kills is dropped
 fn split_gaps(c: &Clip, group: u32) -> Vec<Part> {
-    let (gap, after, before) = (GAP.0 as i64, GAP.1 as i64, GAP.2 as i64);
-    let min_cut = 3;
     let raw = if c.raw_ticks.is_empty() { &c.kill_ticks } else { &c.raw_ticks };
     let mut pairs: Vec<(i64, Option<String>)> = raw.iter().enumerate().map(|(j, t)| (*t, c.victims.get(j).cloned())).collect();
     pairs.sort_by_key(|p| p.0);
-    let mut cuts = Vec::new();
-    for j in 1..pairs.len() {
-        let (a, b) = (pairs[j - 1].0, pairs[j].0);
-        if b - a <= gap * 64 {
-            continue;
-        }
-        let (from, to) = (a + after * 64, b - before * 64);
-        if to - from >= min_cut * 64 {
-            cuts.push((from, to));
-        }
-    }
+    let cuts: Vec<(i64, i64)> = pairs.windows(2).filter_map(|p| dead_time(p[0].0, p[1].0)).collect();
     if cuts.is_empty() {
         return vec![Part { c: c.clone(), group: None, part: 0, parts: 1 }];
     }

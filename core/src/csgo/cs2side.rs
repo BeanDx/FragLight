@@ -14,6 +14,7 @@
 // come in one go because the game shows some effects (the red of a hit) only the first time it plays a moment.
 // For Play::Split the game draws no HUD the first time, it is recorded along with the sound.
 // HLAE can't change the streams or the frame rate inside a recording, so there are several, back to back.
+// The game starts once and stays open for all moments of a clip.
 use std::collections::HashMap;
 use std::fs;
 use std::net::TcpListener;
@@ -43,14 +44,26 @@ const TICK: f64 = crate::demo::TICKRATE;
 /// (15), so the frames fall exactly on the clip's own
 const PRE: i64 = 16;
 /// Recorded frames in a 60th of a second where the motion blur is made: as many as the speed of the picture needs.
-/// Steps of more than a pixel between them show as stripes
-const RATES: [usize; 3] = [6, 12, 24];
+/// They cost most of the time of a recording. UNIT over any of them must not be a multiple of 3: ticks are, and a
+/// recording with another rate would never find a place to begin
+const RATES: [usize; 2] = [6, 12];
+/// Longest way of the picture between two of them, as a part of its width: where the player walks along something, longer
+/// steps show as stripes, and on a turn, where they are filled in, see `pic::fill`
+const WALK: f64 = 2.6 / 1440.0;
+const TURN: f64 = 8.0 / 1440.0;
 /// The same while the layers are recorded too, which is several times slower
-const LAYER_RATE: usize = 12;
+const LAYER_RATE: usize = 6;
 /// The demo shows players this many ticks late
 const LAG: f64 = 2.0;
 /// The player's HUD needs this long after a jump in the demo to lose the spectator parts
 const LEAD: i64 = 180;
+/// The game sometimes lets go of the player, mostly around the start of a round: it is told again after so many ticks
+const HOLD: i64 = 16;
+/// Farther from the player's eyes in the demo than this, the camera is somewhere else. Stairs, landings and the
+/// late picture make less
+const AWAY: f64 = 48.0;
+/// Recordings of the same part before it is given up
+const TRIES: usize = 3;
 
 /// What scripts/csgo.cjs found out for this side
 #[derive(Deserialize)]
@@ -59,6 +72,9 @@ struct Info {
     /// game time minus demo time, seconds
     offset: f64,
     kills: Vec<serde_json::Value>,
+    /// tick at which the match is over, if the clip gets there
+    #[serde(default)]
+    over: Option<i64>,
     /// code of the player's crosshair, or empty
     #[serde(default)]
     crosshair: String,
@@ -94,7 +110,71 @@ struct Take {
 const LAYERS: [&str; 4] = ["cgclean", "cgblack", "cgwhite", "cgdepth"];
 const HUD: [&str; 2] = [LAYERS[1], LAYERS[2]];
 
-pub fn record(s: &Shot, on: Step) -> Result<(), String> {
+/// The running game with our settings in it. Dropped, it closes and puts the player's settings back
+pub struct Session {
+    g: Game,
+    /// where the frames for the blur arrive
+    listener: TcpListener,
+    /// settings of this PC's player that the game would remember
+    old: Vec<(String, String)>,
+    /// crosshair code that the game shows, and what it means if the game had to be asked
+    crosshair: Option<(String, Option<Vec<u8>>)>,
+}
+
+impl Session {
+    fn open(s: &Shot, on: Step) -> Result<Session, String> {
+        let t = Instant::now();
+        let mut g = Game::start(s, &|stage| on([0, 6][stage as usize], 100))?;
+        g.fps = s.fps as usize;
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let old = setup(&mut g, s, port)?;
+        log::info!("cs2: game and demo ready in {:.1} s", t.elapsed().as_secs_f64());
+        Ok(Session { g, listener, old, crosshair: None })
+    }
+
+    /// Closes the game after the last moment
+    pub fn close(mut self) -> Result<(), String> {
+        let back: Vec<String> = self.old.iter().map(|(n, v)| format!("{n} {v}")).collect();
+        self.g.run("back", &back)?;
+        let t = Instant::now();
+        drop(self);
+        log::info!("cs2: closed in {:.1} s", t.elapsed().as_secs_f64());
+        stopped()
+    }
+
+    /// The crosshair of the demo's player where the game doesn't show it by itself
+    fn show_crosshair(&mut self, s: &Shot, info: &Info) -> Result<(), String> {
+        let file = s.dir.join("data").join("crosshair.json");
+        if let Some((_, known)) = self.crosshair.as_ref().filter(|c| c.0 == info.crosshair) {
+            return known.as_ref().map_or(Ok(()), |k| fs::write(file, k)).map_err(|e| format!("crosshair.json: {e}"));
+        }
+        let g = &mut self.g;
+        let decoded = crosshair::decode(&info.crosshair, s.height);
+        let mut asked = None;
+        if let Some(theirs) = decoded.as_ref().filter(|_| crosshair::is_old(&info.crosshair)) {
+            // CS2 shows the crosshair of this PC's player for these: so that one becomes the other
+            let names: Vec<&str> = theirs.keys().map(String::as_str).filter(|n| !self.old.iter().any(|o| o.0 == *n)).collect();
+            if !names.is_empty() { self.old.extend(g.values(&names)?); }
+            game::lend(theirs);
+            g.run("x", &theirs.iter().map(|(n, v)| format!("{n} {}", v.as_str().unwrap_or_default())).collect::<Vec<_>>())?;
+        } else if decoded.is_none() {
+            // a code of a kind that came later
+            match ask_crosshair(g, &info.crosshair, &file) {
+                Ok(()) => asked = fs::read(&file).ok(),
+                Err(e) => {
+                    stopped()?;
+                    log::warn!("cs2: crosshair: {e}");
+                }
+            }
+        }
+        self.crosshair = Some((info.crosshair.clone(), asked));
+        Ok(())
+    }
+}
+
+/// Records a moment. `game`: the one from the moment before, or none yet; after an error it is closed
+pub fn record(game: &mut Option<Session>, s: &Shot, on: Step) -> Result<(), String> {
     let info = Info::read(s)?;
     let (out, raw) = (s.dir.join("cs2"), s.dir.join("cs2_raw"));
     for d in [&out, &raw] {
@@ -106,7 +186,11 @@ pub fn record(s: &Shot, on: Step) -> Result<(), String> {
     }
     fs::create_dir_all(&raw).map_err(|e| e.to_string())?;
     write_crosshair(s, &info)?;
-    let res = play(s, &info, &out, &raw, on).and_then(|_| convert(s, &info, &out, &raw, on));
+    let res = match game.take().map_or_else(|| Session::open(s, on), Ok) {
+        Ok(mut open) => play(&mut open, s, &info, &out, &raw, on).map(|_| *game = Some(open)),
+        Err(e) => Err(e),
+    };
+    let res = res.and_then(|_| convert(s, &info, &out, &raw, on));
     // a failed test, or one with KEEP, leaves the recording for a look
     if !(cfg!(test) && (res.is_err() || std::env::var_os("KEEP").is_some())) { let _ = fs::remove_dir_all(&raw); }
     res
@@ -225,12 +309,11 @@ fn states(w: &Want, first: i64, rate: &[usize], half: f64, times: usize) -> Vec<
 
 // ---- in the game ----
 
-fn play(s: &Shot, info: &Info, out: &Path, raw: &Path, on: Step) -> Result<(), String> {
-    let t = Instant::now();
-    let mut g = Game::start(s, &|stage| on([0, 6][stage as usize], 100))?;
-    g.raw = raw.to_path_buf();
-    g.fps = s.fps as usize;
+fn play(open: &mut Session, s: &Shot, info: &Info, out: &Path, raw: &Path, on: Step) -> Result<(), String> {
     on(20, 100);
+    open.show_crosshair(s, info)?;
+    let (g, listener) = (&mut open.g, &open.listener);
+    (g.raw, g.over) = (raw.to_path_buf(), info.over);
     let (fps, times) = (s.fps as i64, s.times());
     let unit = UNIT / times as i64;
     let at = |f: f64| s.from as f64 + f * TICK / fps as f64;
@@ -243,36 +326,19 @@ fn play(s: &Shot, info: &Info, out: &Path, raw: &Path, on: Step) -> Result<(), S
     let first = (start - s.from) * fps / TICK as i64;
     let end = at(hi as f64 + half).ceil() as i64 + 3;
 
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let mut old = setup(&mut g, s, port)?;
     let weapon: String = g.values(&VIEWMODEL)?.iter().map(|(n, v)| format!("{n} {v}\n")).collect();
     fs::write(s.dir.join("data").join("viewmodel.txt"), weapon).map_err(|e| format!("viewmodel.txt: {e}"))?;
-    let decoded = crosshair::decode(&info.crosshair, s.height);
-    if let Some(theirs) = decoded.as_ref().filter(|_| crosshair::is_old(&info.crosshair)) {
-        // CS2 shows the crosshair of this PC's player for these: so that one becomes the other
-        let names: Vec<&str> = theirs.keys().map(String::as_str).collect();
-        old.extend(g.values(&names)?);
-        game::lend(theirs);
-        g.run("x", &theirs.iter().map(|(n, v)| format!("{n} {}", v.as_str().unwrap_or_default())).collect::<Vec<_>>())?;
-    } else if decoded.is_none() {
-        // a code of a kind that came later
-        if let Err(e) = ask_crosshair(&mut g, &info.crosshair, &s.dir.join("data").join("crosshair.json")) {
-            stopped()?;
-            log::warn!("cs2: crosshair: {e}");
-        }
-    }
-    log::info!("cs2: game and demo ready in {:.1} s", t.elapsed().as_secs_f64());
-
     let split = s.play == Play::Split;
     if split {
         g.bare = true;
-        g.ask("cl_drawhud 0", 100)?;
+        for c in ["cl_drawhud 0", "mirv_noflash 0"] { g.ask(c, 100)?; }
     }
     let t = Instant::now();
     let mut need = rates(s, first..=hi as i64 + half.ceil() as i64 + 1, half);
-    for again in [false, true] {
-        let states = states(&w, first, &need, half, times);
+    let eyes = Eyes::read(s, info)?;
+    let (mut late, mut lost) = (false, 0);
+    loop {
+        let states = states(&w, first, &need.0, half, times);
         let mut plan = Plan::new(s.from, start, unit);
         let mut k = first;
         let mut before = false;
@@ -288,7 +354,7 @@ fn play(s: &Shot, info: &Info, out: &Path, raw: &Path, on: Step) -> Result<(), S
             .collect();
         log::info!("cs2: recordings {:?}", plan.takes.iter().map(|t| (t.at - s.from, t.mult, t.layers.len())).collect::<Vec<_>>());
         if raw_takes.is_empty() {
-            g.play(info.slot, &plan.takes, end, &|| ())?;
+            g.play(info.slot, &plan.takes, end, lost > 0, &|| ())?;
         } else {
             let b = pic::Blur {
                 blur: s.blur,
@@ -298,11 +364,12 @@ fn play(s: &Shot, info: &Info, out: &Path, raw: &Path, on: Step) -> Result<(), S
                 size: (s.width as usize, s.height as usize),
                 dir: out.join(if split { "clean" } else { "hud" }),
                 sharp: (w.layers.clone(), raw.join("sharp")),
+                turns: (0..s.frames).map(|k| usize::try_from(k as i64 - first).ok().and_then(|i| need.1.get(i).copied()).unwrap_or_default()).collect(),
             };
             let expect = raw_takes.iter().map(|(from, step, to)| (to - from) / step).sum::<i64>().max(1);
             log::info!("cs2: {expect} frames for the blur");
             let l = listener.try_clone().map_err(|e| e.to_string())?;
-            blurred(&mut g, info, l, &b, (&plan.takes, end), &|d| on(20 + (38 * d as u64 / expect as u64).min(38), 100))?;
+            blurred(g, info, l, &b, (&plan.takes, end, lost > 0), &|d| on(20 + (38 * d as u64 / expect as u64).min(38), 100))?;
         }
         // the raw frames carry no numbers: the cameras tell whether they are where the blur took them to be
         let wrong = plan.takes.iter().zip(&plan.first).find_map(|(t, first)| match Cam::read(&raw.join(&t.name).join("take0000"), info, s) {
@@ -310,11 +377,22 @@ fn play(s: &Shot, info: &Info, out: &Path, raw: &Path, on: Step) -> Result<(), S
             Ok(c) => Some(format!("{} starts at {} and not at {first}", t.name, c.at[0])),
             Err(e) => Some(e),
         });
-        let Some(wrong) = wrong else { break };
-        log::warn!("cs2: {wrong}");
-        if again { return Err(t!("CS2 recorded the frames at a wrong time, try again").into()); }
-        // once more in the simplest way
-        need.fill(RATES[0] / times);
+        let away = plan.takes.iter().filter(|t| t.screen != Screen::Off || !t.layers.is_empty()).find_map(|t| eyes.away(&Cam::read(&raw.join(&t.name).join("take0000"), info, s).ok()?));
+        match (wrong, away) {
+            (None, None) => break,
+            (Some(wrong), _) => {
+                log::warn!("cs2: {wrong}");
+                if late { return Err(t!("CS2 recorded the frames at a wrong time, try again").into()); }
+                // once more in the simplest way
+                late = true;
+                need.0.fill(RATES[0] / times);
+            }
+            (None, Some(away)) => {
+                log::warn!("cs2: pictures: {away}");
+                lost += 1;
+                if lost == TRIES { return Err(t!("CS2 kept showing something else instead of the player, try again").into()); }
+            }
+        }
         for t in &plan.takes { let _ = fs::remove_dir_all(raw.join(&t.name)); }
         let _ = fs::remove_dir_all(raw.join("sharp"));
     }
@@ -328,15 +406,18 @@ fn play(s: &Shot, info: &Info, out: &Path, raw: &Path, on: Step) -> Result<(), S
         for c in ["cl_drawhud 1", "mirv_noflash 1"] { g.ask(c, 100)?; }
     }
     let sound = Take { at: s.from - PRE, name: "sound".into(), screen: Screen::Off, layers: if split { &HUD } else { &[] }, mult: 1 };
-    g.play(info.slot, &[sound], s.to + 6, &|| ())?;
+    // CS:GO takes the height of the eyes from this one, and the clip its sound
+    for n in 1.. {
+        g.play(info.slot, std::slice::from_ref(&sound), s.to + 6, n > 1 || !(split || cfg!(test) && std::env::var_os("LOOSE").is_some()), &|| ())?;
+        let take = raw.join(&sound.name).join("take0000");
+        let Some(away) = eyes.away(&Cam::read(&take, info, s)?) else { break };
+        log::warn!("cs2: sound: {away}");
+        if n == TRIES { return Err(t!("CS2 kept showing something else instead of the player, try again").into()); }
+        fs::remove_dir_all(raw.join(&sound.name)).map_err(|e| e.to_string())?;
+    }
     log::info!("cs2: sound and camera in {:.1} s", t.elapsed().as_secs_f64());
     on(75, 100);
-    let back: Vec<String> = old.into_iter().map(|(n, v)| format!("{n} {v}")).collect();
-    g.run("back", &back)?;
-    let t = Instant::now();
     if cfg!(test) { let _ = fs::write(raw.join("console.txt"), g.since(0)); }
-    drop(g);
-    log::info!("cs2: closed in {:.1} s", t.elapsed().as_secs_f64());
     stopped()
 }
 
@@ -377,9 +458,9 @@ impl Plan {
     }
 }
 
-/// Recorded frames per video frame that the blur needs, for every video frame of `frames`: from the turns
-/// and steps of the player in data/. `half`: half of the exposure
-fn rates(s: &Shot, frames: std::ops::RangeInclusive<i64>, half: f64) -> Vec<usize> {
+/// For every video frame of `frames`, from the turns and steps of the player in data/: recorded frames per video frame
+/// that the blur needs, and how far the picture moves because the player turns, pixels. `half`: half of the exposure
+fn rates(s: &Shot, frames: std::ops::RangeInclusive<i64>, half: f64) -> (Vec<usize>, Vec<(f64, f64)>) {
     let fps = s.fps as f64;
     let data = s.dir.join("data");
     let b = fs::read(data.join("frames.bin")).unwrap_or_default();
@@ -393,24 +474,28 @@ fn rates(s: &Shot, frames: std::ops::RangeInclusive<i64>, half: f64) -> Vec<usiz
         .filter_map(|l| l.strip_prefix("fov ")?.split_once(' '))
         .filter_map(|(t, v)| Some((t.parse().ok()?, v.parse().ok()?)))
         .collect();
-    // pixels per video frame
+    let wide = s.width as f64;
+    // widths per video frame: turn to the side and up, steps
     let speed = |k: i64| {
         let t = k as f64 * TICK / fps - LAG;
-        let turn = (-1..=1)
-            .map(|d| {
-                let (a, b) = (t + d as f64, t + d as f64 + 1.0);
-                let yaw = (cell(b, 7) - cell(a, 7) + 540.0).rem_euclid(360.0) - 180.0;
-                (yaw * cell(a, 6).to_radians().cos()).hypot(cell(b, 6) - cell(a, 6)).to_radians() * TICK / fps
-            })
-            .fold(0.0, f64::max);
+        let turn = |a: f64, b: f64| {
+            let yaw = (cell(b, 7) - cell(a, 7) + 540.0).rem_euclid(360.0) - 180.0;
+            let per = |deg: f64| deg.to_radians() * TICK / fps / (b - a);
+            (per(yaw * cell(a, 6).to_radians().cos()), -per(cell(b, 6) - cell(a, 6)))
+        };
+        let most = (-1..=1).map(|d| turn(t + d as f64, t + d as f64 + 1.0)).map(|v| v.0.hypot(v.1)).fold(0.0, f64::max);
         // walls are around 200 units away
         let walk = cell(t, 3).hypot(cell(t, 4)) / fps / 200.0;
         let fov = zoom.iter().rev().find(|z| z.0 <= t.max(0.0)).map_or(0.0, |z| z.1);
-        (turn + walk) * s.width as f64 / 2.0 / if fov > 0.0 { (fov / 2.0).to_radians().tan() } else { 1.0 }
+        let look = 0.5 / if fov > 0.0 { (fov / 2.0).to_radians().tan() } else { 1.0 };
+        let mean = turn(t - 1.0, t + 1.0);
+        (most * look, walk * look, (mean.0 * look * wide, mean.1 * look * wide))
     };
     let rates = RATES.map(|r| r / s.times());
-    let k: Vec<usize> = frames
-        .map(|k| rates.iter().copied().find(|r| speed(k) <= *r as f64).unwrap_or(rates[rates.len() - 1]))
+    let speeds: Vec<(f64, f64, (f64, f64))> = frames.map(speed).collect();
+    let k: Vec<usize> = speeds
+        .iter()
+        .map(|(turn, walk, _)| rates.iter().copied().find(|r| *turn <= *r as f64 * TURN && *walk <= *r as f64 * WALK).unwrap_or(rates[rates.len() - 1]))
         .collect();
     let spread = |v: &[usize], r: usize, f: fn(usize, usize) -> usize| -> Vec<usize> {
         (0..v.len()).map(|i| v[i.saturating_sub(r)..(i + r + 1).min(v.len())].iter().copied().reduce(f).unwrap_or(0)).collect()
@@ -418,7 +503,7 @@ fn rates(s: &Shot, frames: std::ops::RangeInclusive<i64>, half: f64) -> Vec<usiz
     // all frames that a fast one is blended into, and no slow part shorter than half a second
     let k = spread(&k, half.ceil() as usize + 2 * s.times(), usize::max);
     let long = 15 * s.times();
-    spread(&spread(&k, long, usize::max), long, usize::min)
+    (spread(&spread(&k, long, usize::max), long, usize::min), speeds.into_iter().map(|v| v.2).collect())
 }
 
 /// Streams and the look of the picture. Returns the changed settings that the game would remember
@@ -484,14 +569,14 @@ fn ask_crosshair(g: &mut Game, code: &str, to: &Path) -> Result<(), String> {
 }
 
 /// Plays the takes; their raw frames are blurred as they come
-fn blurred(g: &mut Game, info: &Info, l: TcpListener, b: &pic::Blur, (takes, end): (&[Take], i64), on: &dyn Fn(usize)) -> Result<(), String> {
+fn blurred(g: &mut Game, info: &Info, l: TcpListener, b: &pic::Blur, (takes, end, hold): (&[Take], i64, bool), on: &dyn Fn(usize)) -> Result<(), String> {
     let (stop, done) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
     let work = {
         let (b, stop, done) = (b.clone(), stop.clone(), done.clone());
         std::thread::spawn(move || pic::receive(l, &b, &stop, &done))
     };
     // on an error the closing game ends the connection, and the thread with it
-    let played = g.play(info.slot, takes, end, &|| on(done.load(Ordering::Relaxed)));
+    let played = g.play(info.slot, takes, end, hold, &|| on(done.load(Ordering::Relaxed)));
     stop.store(true, Ordering::SeqCst);
     played?;
     let t = Instant::now();
@@ -508,8 +593,11 @@ fn blurred(g: &mut Game, info: &Info, l: TcpListener, b: &pic::Blur, (takes, end
 }
 
 impl Game {
-    /// Plays the demo up to `end` and records the takes, each into <raw>/<name>/take0000
-    fn play(&mut self, slot: usize, takes: &[Take], end: i64, on: &dyn Fn()) -> Result<(), String> {
+    /// Plays the demo up to `end` and records the takes, each into <raw>/<name>/take0000. `hold`: the camera is put on
+    /// the player again and again during the recording too, not only before it
+    fn play(&mut self, slot: usize, takes: &[Take], end: i64, hold: bool, on: &dyn Fn()) -> Result<(), String> {
+        if self.ended { self.again()?; }
+        self.ended = self.over.is_some_and(|o| end > o);
         let raw = self.raw.display().to_string().replace('\\', "/");
         let who = ["spec_mode 2".to_string(), format!("spec_player {slot}")];
         let lines = |list: &[&str]| list.iter().map(|l| l.to_string()).collect::<Vec<_>>();
@@ -518,9 +606,14 @@ impl Game {
         // the player's own HUD brings its radar even without a HUD: off again behind it
         let hud = ["mirv_pov_parts 16383", "mirv_pov false", "mirv_pov true", "cl_drawhud_force_radar -1"];
         let pov = self.cfg("p", &[&who[..], &lines(&hud[..if self.bare { 4 } else { 3 }])[..]].concat())?;
-        let finish = self.cfg("e", &lines(&["mirv_streams record end", "host_framerate 0"]))?;
+        // it must not play on to the end of the match, see `ended`
+        let finish = self.cfg("e", &lines(&["mirv_streams record end", "host_framerate 0", "demo_pause"]))?;
         let start = takes[0].at;
         let mut go = vec!["mirv_cmd clear".into(), format!("mirv_cmd addAtTick {} \"{pov}\"", (start - LEAD).max(1)), format!("mirv_cmd addAtTick {} \"{fast}\"", start - 2)];
+        let back = self.cfg("w", &who)?;
+        // a test looks whether a lost camera is noticed
+        let loose = cfg!(test) && !hold && std::env::var_os("LOOSE").is_some();
+        go.extend(holds(start, end, hold).filter(|_| !loose).map(|t| format!("mirv_cmd addAtTick {t} \"{back}\"")));
         for (i, t) in takes.iter().enumerate() {
             let mut c = if i == 0 { who.to_vec() } else { lines(&["mirv_streams record end"]) };
             c.push(format!("mirv_streams record screen enabled {}", (t.screen != Screen::Off) as u8));
@@ -544,7 +637,35 @@ impl Game {
     }
 }
 
+/// Ticks on which the camera is put on the player again
+fn holds(start: i64, end: i64, hold: bool) -> impl Iterator<Item = i64> {
+    let last = if hold { end } else { start - 4 };
+    (start - LEAD + HOLD..last).step_by(HOLD as usize).filter(|t| *t > 1)
+}
+
 // ---- the recorded files ----
+
+/// The player's eyes at every 60th of a second of the clip until the match is over, worked out from the demo
+struct Eyes(Vec<[f64; 3]>);
+
+impl Eyes {
+    fn read(s: &Shot, info: &Info) -> Result<Eyes, String> {
+        let text = fs::read_to_string(s.dir.join("data").join("cam.csv")).map_err(|e| format!("cam.csv: {e}"))?;
+        let until = info.over.map_or(usize::MAX, |o| ((o - s.from).max(0) * FPS as i64 / TICK as i64) as usize);
+        Ok(Eyes(text.lines().skip(1).take(until).filter_map(|l| l.split(',').skip(1).take(3).filter_map(|v| v.parse().ok()).collect::<Vec<f64>>().try_into().ok()).collect()))
+    }
+
+    /// What is wrong with a recording whose camera wasn't in the player's eyes
+    fn away(&self, cam: &Cam) -> Option<String> {
+        let far: Vec<(i64, f64)> = cam.at.iter().zip(&cam.rows).filter(|(at, _)| *at % UNIT == 0).filter_map(|(at, r)| {
+            let e = self.0.get(usize::try_from(at / UNIT).ok()?)?;
+            Some((at / UNIT, (0..3).map(|i| (r[i + 1] - e[i]).powi(2)).sum::<f64>().sqrt()))
+        }).filter(|f| f.1 > AWAY).collect();
+        // a single frame may be a jump of the player that the demo makes in one step
+        let most = far.iter().map(|f| f.1).fold(0.0, f64::max);
+        (far.len() > 3).then(|| format!("the camera is not with the player in {} frames, from {} on, at most {most:.0} units away", far.len(), far[0].0))
+    }
+}
 
 /// Camera of a take: one line per recorded frame
 struct Cam {
@@ -642,7 +763,21 @@ fn convert(s: &Shot, info: &Info, out: &Path, raw: &Path, on: Step) -> Result<()
         })?;
     }
     let mut csv = String::from("frame,x,y,z,pitch,yaw,roll,fov_h\n");
+    let eyes = fs::read_to_string(s.dir.join("data").join("cam.csv")).map_err(|e| format!("cam.csv: {e}"))?;
+    let eyes: Vec<&str> = eyes.lines().skip(1).collect();
+    // CS:GO stays with the player when CS2 goes to the winners
+    let place = |l: &str| -> Option<[f64; 3]> { l.split(',').skip(1).take(3).filter_map(|v| v.parse().ok()).collect::<Vec<f64>>().try_into().ok() };
+    // the demo's own are 60 a second
+    let own = |i: usize| eyes.get(i / s.times()).copied();
+    let left = info.over.and_then(|o| {
+        let over = ((o - s.from).max(0) as f64 * s.fps as f64 / TICK) as usize;
+        (over..s.frames).find(|i| own(*i).and_then(place).is_some_and(|e| (0..3).map(|c| (whole.rows[zero + i][c + 1] - e[c]).powi(2)).sum::<f64>().sqrt() > AWAY))
+    });
     for (i, r) in whole.rows[zero..zero + s.frames].iter().enumerate() {
+        if let Some((_, l)) = own(i).filter(|_| left.is_some_and(|k| i >= k)).and_then(|l| l.split_once(',')) {
+            csv += &format!("{i},{l}\n");
+            continue;
+        }
         csv += &format!("{i},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6}\n", r[1], r[2], r[3], r[5], r[6], r[4], r[7]);
     }
     fs::write(out.join("cam.csv"), csv).map_err(|e| e.to_string())?;
@@ -678,6 +813,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_rate_finds_a_place_to_begin() {
+        for times in [1, 2] {
+            assert!(RATES.iter().all(|r| r % times == 0 && UNIT / times as i64 % (r / times) as i64 == 0 && UNIT / *r as i64 % 3 != 0));
+        }
+    }
+
+    #[test]
     fn recordings_join_on_the_frames_of_the_clip() {
         for from in [0, 129837] {
             for t in from..from + 40 {
@@ -693,6 +835,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_camera_that_left_the_player_is_noticed() {
+        let eyes = Eyes((0..600).map(|k| [k as f64 * 4.0, 0.0, 64.0]).collect());
+        // starts before the clip, two frames in a 60th of a second, a little late
+        let cam = |x: &dyn Fn(i64) -> [f64; 3]| {
+            let at: Vec<i64> = (-30..1200).map(|i| i * UNIT / 2).collect();
+            let rows = at.iter().map(|a| { let p = x(a.div_euclid(UNIT)); [0.0, p[0], p[1], p[2], 0.0, 0.0, 0.0, 90.0] }).collect();
+            Cam { at, rows }
+        };
+        let good = |k: i64| [k as f64 * 4.0 - 9.0, 3.0, 50.0];
+        assert_eq!(eyes.away(&cam(&good)), None);
+        assert_eq!(eyes.away(&cam(&|k| if k == 200 { [0.0; 3] } else { good(k) })), None);
+        // somebody else, only at first; behind the player's back; lying where somebody died
+        assert!(eyes.away(&cam(&|k| if k < 90 { [0.0, 900.0, 64.0] } else { good(k) })).unwrap().contains("in 90 frames, from 0 on"));
+        assert!(eyes.away(&cam(&|k| [k as f64 * 4.0 - 100.0, 0.0, 70.0])).is_some());
+        assert!(eyes.away(&cam(&|_| [-390.0, 1472.0, -110.0])).is_some());
+
+        let calm: Vec<i64> = holds(1000, 3000, false).collect();
+        assert!(calm[0] > 1000 - LEAD && *calm.last().unwrap() < 1000 - 2, "nothing touches the recording");
+        assert!(holds(1000, 3000, true).last().unwrap() >= 3000 - HOLD);
+        assert!(holds(20, 100, true).all(|t| t > 1));
     }
 
     fn shot(frames: usize, mode: Mode, play: Play, windows: &[(usize, usize)], blur: f32) -> Shot {
@@ -746,7 +911,7 @@ mod tests {
     }
 
     /// Records the clip from the environment: DEMO, STEAMID, FROM, TO, WINDOWS (511-607,700-700), BLUR, SIZE (960x720), OUT;
-    /// if wanted MODE (toCs2, csgo), PLAY (every, split) and HQ
+    /// if wanted MODE (toCs2, csgo), PLAY (every, split) and HQ. LOOSE=1: the first try doesn't hold the camera on the player
     #[test]
     #[ignore]
     fn cs2_clip() {
@@ -807,7 +972,13 @@ mod tests {
         let t = Instant::now();
         let last = AtomicUsize::new(999);
         let on = |d: u64, _: u64| if last.swap(d as usize, Ordering::SeqCst) != d as usize { print!("{d}% ") };
-        let r = if s.mode == Mode::Csgo { without_game(&s) } else { record(&s, &on) };
+        let r = if s.mode == Mode::Csgo { without_game(&s) } else {
+            let mut game = None;
+            // AGAIN=1: a second time in the same game, as the next moment of a clip
+            let n = 1 + std::env::var_os("AGAIN").is_some() as usize;
+            let r = (0..n).try_for_each(|_| record(&mut game, &s, &on));
+            game.map_or(Ok(()), Session::close).and(r)
+        };
         println!("\nrecorded in {:.1} s: {r:?}", t.elapsed().as_secs_f64());
         r.unwrap();
     }

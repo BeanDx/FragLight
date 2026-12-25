@@ -12,26 +12,26 @@ use iced::gradient::Linear;
 use iced::widget::{Space, column, container, image, row, slider, space, stack, text};
 use iced::{Background, Border, Color, Element, Gradient, Length, Padding, Radians, Task};
 use std::f32::consts::PI;
-use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const STEAM_INSTALL: &str = "steam://install/4465480";
-// measured on an RX 9070 GRE with a 14 s clip: both games start, load the map and record, then the frames are joined
-/// About how many seconds a clip of this length takes; one switch is measured with 14.6 s at 960x720
+/// About how many seconds a clip of this length takes. Measured on an RX 9070 GRE with three moments of 54 s, 12 s of them
+/// in CS:GO, at 1440x1080: 6 minutes
 fn seconds(c: &Cfg, length: f64) -> f64 {
-    let base = match (c.mode, c.play) {
-        (Mode::Csgo, _) => 120.0,
-        // not measured as a whole: CS:GO only, as much for CS2, and 25 s for the transitions, more when all is drawn twice
-        (_, Play::Every) => 265.0,
-        (_, Play::Split) => 290.0,
-        (Mode::ToCsgo, Play::One) => 170.0,
-        (Mode::ToCs2, Play::One) => 225.0,
+    // parts of the clip that are seen in CS2 and in CS:GO
+    let (cs2, csgo) = match (c.mode, c.play) {
+        (Mode::Csgo, _) => (0.0, 1.0),
+        (_, Play::Split) => (1.0, 1.0),
+        (_, Play::Every) => (1.0, 0.5),
+        (Mode::ToCsgo, Play::One) => (1.0, 0.35),
+        (Mode::ToCs2, Play::One) => (1.0, 0.65),
     };
     let size = (c.size.0 * c.size.1) as f64 / (960.0 * 720.0);
-    // the games start and load for about a third of it
-    base * (0.3 + 0.7 * length / 14.6 * c.fps as f64 / csgo::FPS as f64) * (0.6 + 0.4 * size)
+    // every game starts and loads the map once; CS2 plays the whole clip for the sound
+    let start = 10.0 + if cs2 > 0.0 { 22.0 } else { 0.0 } + 45.0;
+    start + length * (2.5 * cs2 + 3.6 * csgo + 0.4) * (0.6 + 0.4 * size) * c.fps as f64 / csgo::FPS as f64
 }
 
 const HV_FOLDER: u32 = 1;
@@ -61,7 +61,7 @@ const HV_MIX: u32 = 91;
 const HV_COUNT: u32 = 40; // +0 auto, +n
 const HV_PLAYER: u32 = 200; // +i
 const HV_MO: u32 = 1000; // + round, 3D preview + 1000
-const HV_PART: u32 = 4000; // + 32 * round + i
+const HV_GAPS: u32 = 4000; // +0/+1
 const HV_KILL: u32 = 10000; // + 64 * round + kill
 const HV_WHICH: u32 = 20000; // + number of the switch
 
@@ -85,6 +85,7 @@ enum CEv {
     Prog(&'static str, u64, u64),
     /// moment that is recorded now, and all
     Moment(usize, usize),
+    Share(f32, f32),
     Warn(String),
     Done(Result<String, String>),
     Inst(&'static str, u64, u64),
@@ -110,8 +111,8 @@ pub enum CgMsg {
     Install,
     Remove,
     Pick(u32),
-    /// round, and its kills that go into the clip
-    Part(u32, usize, usize),
+    /// the rounds without the dead time between their kills
+    CutGaps(bool),
     /// how many switches; None is automatic
     Count(Option<usize>),
     /// a switch on this kill, or none any more
@@ -155,10 +156,10 @@ pub struct CgUi {
     warn: Option<String>,
     /// moment that is recorded now, and all
     moment: (usize, usize),
+    /// what `run` is about, as a part of the whole render, percent
+    share: (f32, f32),
     /// picked rounds for the "demo|player" pair; reset when that changes
     pick: Option<(String, Vec<u32>)>,
-    /// kills of a round that go into the clip; without an entry: the part with the most kills
-    parts: HashMap<u32, (usize, usize)>,
     /// where the games change
     turns: Turns,
     /// number of the switch whose transition is being chosen
@@ -171,7 +172,7 @@ pub struct CgUi {
 
 impl Default for CgUi {
     fn default() -> Self {
-        CgUi { cfg: csgo::load_cfg(), peek: Default::default(), st: None, checking: false, inst: None, inst_err: None, run: None, result: None, err: None, warn: None, moment: (0, 1), pick: None, parts: HashMap::new(), turns: Turns::Auto, which: 0, demos: None, auto: std::env::var("CLIPFORGE_CSGO").ok() }
+        CgUi { cfg: csgo::load_cfg(), peek: Default::default(), st: None, checking: false, inst: None, inst_err: None, run: None, result: None, err: None, warn: None, moment: (0, 1), share: (0.0, 0.0), pick: None, turns: Turns::Auto, which: 0, demos: None, auto: std::env::var("CLIPFORGE_CSGO").ok() }
     }
 }
 
@@ -198,18 +199,13 @@ pub(crate) fn save_cfg(c: &csgo::Cfg) {
     }
 }
 
-/// How far the whole render is, 0..100. `moment`: the one that is recorded now, and all
-fn percent((step, done, of): (&str, u64, u64), (now, all): (usize, usize), mode: Mode) -> f32 {
+/// How far the whole render is, 0..100. `share`: from where to where this step goes
+fn percent((step, done, of): (&str, u64, u64), (from, to): (f32, f32)) -> f32 {
     let part = if of > 0 { (done as f32 / of as f32).min(1.0) } else { 0.0 };
-    // every moment takes its share of the way
-    let share = |part: f32| if all > 1 { 4.0 + 95.0 * (now as f32 + (part - 4.0) / 96.0) / all as f32 } else { part };
     match step {
         "music" => 1.0,
-        "export" => 2.0,
-        "cs2" => share(4.0 + 38.0 * part),
-        "csgo" if mode == Mode::Csgo => share(4.0 + 84.0 * part),
-        "csgo" => share(42.0 + 46.0 * part),
-        "join" => share(88.0 + 12.0 * part),
+        "export" => 2.0 + 2.0 * part,
+        "cs2" | "csgo" | "join" => from + (to - from) * part,
         "glue" => 99.0,
         _ => 100.0,
     }
@@ -218,14 +214,14 @@ fn percent((step, done, of): (&str, u64, u64), (now, all): (usize, usize), mode:
 /// What is going on, with the number of the moment when there are several
 fn state_name(step: &str, (now, all): (usize, usize)) -> String {
     match step {
-        "cs2" | "csgo" | "join" if all > 1 => format!("{} · {}", t!("moment {i} of {n}", i = now + 1, n = all), stage_name(step)),
+        "cs2" | "csgo" if all > 1 => format!("{} · {}", t!("moment {i} of {n}", i = now + 1, n = all), stage_name(step)),
         _ => stage_name(step).to_string(),
     }
 }
 
 /// The progress for the hint over the game
-fn hint(run: (&str, u64, u64), moment: (usize, usize), mode: Mode) -> OverlayState {
-    OverlayState { phase: "rec", key: String::new(), title: state_name(run.0, moment), clip: moment.0 + 1, total: moment.1, pct: percent(run, moment, mode) }
+fn hint(run: (&str, u64, u64), moment: (usize, usize), share: (f32, f32)) -> OverlayState {
+    OverlayState { phase: "rec", key: String::new(), title: state_name(run.0, moment), clip: moment.0 + 1, total: moment.1, pct: percent(run, share) }
 }
 
 fn map_info(map: &str) -> Option<bool> {
@@ -275,12 +271,7 @@ impl App {
 
     /// Kill ticks of every moment of the clip, and where the games change
     pub(crate) fn cg_picked(&self) -> Option<(Vec<Vec<i64>>, Turns)> {
-        let ticks = |c: &&Clip| {
-            let t = Self::cg_ticks(c);
-            let (a, b) = self.cg_part(c.round, &t);
-            t[a..b].to_vec()
-        };
-        let moments: Vec<Vec<i64>> = self.cg_sel().iter().map(ticks).collect();
+        let moments: Vec<Vec<i64>> = self.cg_sel().into_iter().map(Self::cg_ticks).collect();
         (!moments.is_empty() && moments.iter().all(|m| !m.is_empty())).then(|| (moments, self.cg.turns.clone()))
     }
 
@@ -299,22 +290,13 @@ impl App {
         self.cg.which.min(self.cg_chain(&self.cg.turns).len().saturating_sub(1))
     }
 
-    /// Kills of the round that go into the clip
-    fn cg_part(&self, round: u32, ticks: &[i64]) -> (usize, usize) {
-        if let Some(p) = self.cg.parts.get(&round).filter(|p| p.0 < p.1 && p.1 <= ticks.len()) {
-            return *p;
-        }
-        // the first one of the longest parts
-        csgo::parts(ticks).into_iter().rev().max_by_key(|r| r.len()).map_or((0, 0), |r| (r.start, r.end))
-    }
-
     pub(crate) fn cg_update(&mut self, m: CgMsg) -> Task<Msg> {
         self.now = Instant::now();
-        if matches!(m, CgMsg::Pick(_) | CgMsg::Part(..) | CgMsg::Count(_) | CgMsg::Turn(_) | CgMsg::Mode(_) | CgMsg::Play(_) | CgMsg::Freeze(_) | CgMsg::Style(_) | CgMsg::SameStyle | CgMsg::MixStyles) {
+        if matches!(m, CgMsg::Pick(_) | CgMsg::CutGaps(_) | CgMsg::Count(_) | CgMsg::Turn(_) | CgMsg::Mode(_) | CgMsg::Play(_) | CgMsg::Freeze(_) | CgMsg::Style(_) | CgMsg::SameStyle | CgMsg::MixStyles) {
             self.music_stale();
         }
         // a switch keeps its transition when others come or go
-        let kept = matches!(m, CgMsg::Count(_) | CgMsg::Turn(_)).then(|| self.cg_chain(&self.cg.turns));
+        let kept = matches!(m, CgMsg::Count(_) | CgMsg::Turn(_) | CgMsg::CutGaps(_)).then(|| self.cg_chain(&self.cg.turns));
         match m {
             CgMsg::Status(s) => {
                 self.cg.checking = false;
@@ -367,12 +349,11 @@ impl App {
                     None => rounds.push(r),
                 }
                 self.cg.pick = Some((key, rounds));
-                self.cg.parts.remove(&r);
                 self.cg.turns = Turns::Auto;
             }
-            CgMsg::Part(r, a, b) => {
-                self.cg.parts.insert(r, (a, b));
-                self.cg.turns = Turns::Auto;
+            CgMsg::CutGaps(on) => {
+                self.cg.cfg.cut_gaps = on;
+                save_cfg(&self.cg.cfg);
             }
             CgMsg::Count(n) => self.cg.turns = n.map_or(Turns::Auto, Turns::Count),
             CgMsg::Turn(at) => {
@@ -461,6 +442,7 @@ impl App {
             match e {
                 CEv::Prog(s, d, t) => c.run = Some((s, d, t)),
                 CEv::Moment(i, n) => c.moment = (i, n),
+                CEv::Share(a, b) => c.share = (a, b),
                 CEv::Warn(w) => c.warn = Some(w),
                 CEv::Done(res) => {
                     log::info!("CS:GO clip: {res:?}");
@@ -501,6 +483,7 @@ impl App {
             steamid: id.clone(),
             map: self.bc_map(),
             moments,
+            cut_gaps: cfg.cut_gaps,
             turns,
             mode: cfg.mode,
             play: cfg.play,
@@ -525,20 +508,20 @@ impl App {
         c.warn = None;
         c.result = None;
         c.moment = (0, 1);
+        c.share = (0.0, 0.0);
         c.run = Some(("export", 0, 0));
         if let Ok(mut q) = QUEUE.lock() {
             q.clear();
         }
         std::thread::spawn(move || {
-            let mode = job.mode;
-            let state = Mutex::new((("export", 0, 0), (0, 1)));
+            let state = Mutex::new((("export", 0, 0), (0, 1), (0.0, 0.0)));
             let over = AtomicBool::new(false);
             let res = std::thread::scope(|s| {
                 // the hint over the picture of the game gets the progress from here, without waiting for the window
                 s.spawn(|| {
                     while !over.load(Ordering::SeqCst) {
-                        let (run, moment) = *state.lock().unwrap();
-                        let hint = csgo::on_screen().map(|r| (hint(run, moment, mode), r));
+                        let (run, moment, share) = *state.lock().unwrap();
+                        let hint = csgo::on_screen().map(|r| (hint(run, moment, share), r));
                         crate::overlay::feed(&hint);
                         std::thread::sleep(Duration::from_millis(200));
                     }
@@ -552,6 +535,13 @@ impl App {
                     Ev::Moment(i, n) => {
                         state.lock().unwrap().1 = (i, n);
                         push(CEv::Moment(i, n));
+                    }
+                    Ev::Share(from, to) => {
+                        // the step before is over, its progress must not count for this one
+                        let mut s = state.lock().unwrap();
+                        s.2 = (from, to);
+                        s.0.1 = 0;
+                        push(CEv::Share(from, to));
                     }
                     Ev::Warning(w) => push(CEv::Warn(w)),
                 });
@@ -740,34 +730,17 @@ impl App {
         self.card_with(t!("Moment"), meta, change, body, Length::Fill)
     }
 
-    /// Parts of the rounds with long pauses between the kills; None: there is nothing to choose
+    /// Whole rounds or without their dead time; None: the kills are so close together that it makes no difference
     fn cg_parts(&self) -> Option<Element<'_, Msg>> {
-        let mut body = column![].spacing(8);
-        let sel = self.cg_sel();
-        let mut any = false;
-        for c in &sel {
-            let ticks = Self::cg_ticks(c);
-            let parts = csgo::parts(&ticks);
-            if parts.len() < 2 { continue; }
-            any = true;
-            let now = self.cg_part(c.round, &ticks);
-            let whole = 0..ticks.len();
-            let title = if sel.len() > 1 { format!("{} · R{:02}", t!("What to record"), c.round) } else { t!("What to record").to_string() };
-            let mut r = row![text(title).size(14).color(col(TEXT)).width(180)].spacing(8).align_y(iced::Alignment::Center);
-            for (i, p) in parts.into_iter().chain([whole.clone()]).enumerate() {
-                let name = if p == whole {
-                    t!("Whole round").to_string()
-                } else if p.len() == 1 {
-                    t!("Kill {n}", n = p.start + 1)
-                } else {
-                    t!("Kills {a}-{b}", a = p.start + 1, b = p.end)
-                };
-                let label = format!("{name} · {}", fmt_dur(csgo::length(&ticks[p.clone()])));
-                r = r.push(self.cg_opt(HV_PART + 32 * c.round + i as u32, label, now == (p.start, p.end), CgMsg::Part(c.round, p.start, p.end)));
-            }
-            body = body.push(r.wrap());
+        let (picked, _) = self.cg_picked()?;
+        let length = |cut| picked.iter().map(|m| csgo::length(m, cut)).sum::<f64>();
+        if length(true) == length(false) { return None; }
+        let mut r = row![text(t!("What to record")).size(14).color(col(TEXT)).width(180)].spacing(8).align_y(iced::Alignment::Center);
+        for (i, (cut, name)) in [(true, t!("Without the quiet parts")), (false, t!("Whole round"))].into_iter().enumerate() {
+            r = r.push(self.cg_opt(HV_GAPS + i as u32, format!("{name} · {}", fmt_dur(length(cut))), self.cg.cfg.cut_gaps == cut, CgMsg::CutGaps(cut)));
         }
-        any.then(|| body.push(text(t!("The kills of this round are far apart, so by default only the best part is recorded.")).size(12).color(col(DIM))).into())
+        let about = t!("The quiet parts are long stretches without kills, when the player only runs around. Without them the render is shorter too.");
+        Some(column![r.wrap(), text(about).size(12).color(col(DIM))].spacing(8).into())
     }
 
     /// How often and where the games change: a number, and all kills of the clip in their order, each a button for a switch
@@ -789,14 +762,13 @@ impl App {
         };
         for (m, c) in self.cg_sel().into_iter().enumerate() {
             let ticks = Self::cg_ticks(c);
-            let (a, b) = self.cg_part(c.round, &ticks);
             let (name, color) = game(csgo_now);
             let mut r = row![label(format!("R{:02}", c.round)), text(name).font(MONO_B).size(12).color(col(color))].spacing(8).align_y(iced::Alignment::Center);
-            let mut k = a;
-            while k < b {
+            let mut k = 0;
+            while k < ticks.len() {
                 // kills with one shot are one button
-                let end = (k..b).find(|j| ticks[*j] != ticks[k]).unwrap_or(b);
-                let at = (m, k - a);
+                let end = (k..ticks.len()).find(|j| ticks[*j] != ticks[k]).unwrap_or(ticks.len());
+                let at = (m, k);
                 let here = chain.iter().find(|t| t.0 == at);
                 if here.is_some_and(|t| t.1) {
                     csgo_now = !csgo_now;
@@ -917,9 +889,7 @@ impl App {
         let mine = |i: usize| c.styles.get(i).copied().flatten();
         let cards = chain.iter().zip(&looks).enumerate().map(|(i, (((m, k), before), look))| {
             let clip = sel.get(*m);
-            let first = clip.map_or(0, |c| self.cg_part(c.round, &Self::cg_ticks(c)).0);
-            let kill = first + k + 1;
-            let place = if *before { t!("before kill {n}", n = kill) } else { t!("kill {n}", n = kill) };
+            let place = if *before { t!("before kill {n}", n = k + 1) } else { t!("kill {n}", n = k + 1) };
             let place = format!("R{:02} · {place}", clip.map_or(0, |c| c.round));
             self.cg_switch(i, i == which, place, *look, mine(i))
         });
@@ -982,7 +952,7 @@ impl App {
         let sel = self.cg_sel();
         let picked = self.cg_picked().map(|p| p.0).unwrap_or_default();
         let pct = match c.run {
-            Some(run) => percent(run, c.moment, c.cfg.mode),
+            Some(run) => percent(run, c.share),
             None if c.result.is_some() => 100.0,
             None => 0.0,
         };
@@ -993,10 +963,8 @@ impl App {
         };
         let mut info = row![text(if sel.is_empty() { t!("no moment picked").to_string() } else { sel.iter().map(|m| format!("R{:02} · {}K", m.round, m.kill_ticks.len())).collect::<Vec<_>>().join(" + ") }).font(MONO).size(13).color(col(TEXT))].spacing(16);
         if !picked.is_empty() {
-            let lengths: Vec<f64> = picked.iter().map(|m| csgo::length(m)).collect();
-            // the games start again for every moment
-            let time = lengths.iter().map(|l| seconds(&c.cfg, *l)).sum::<f64>();
-            info = info.push(text(t!("clip {len}, render ≈ {time}", len = fmt_dur(lengths.iter().sum()), time = fmt_dur(time))).font(MONO).size(13).color(col(DIM)));
+            let length: f64 = picked.iter().map(|m| csgo::length(m, c.cfg.cut_gaps)).sum();
+            info = info.push(text(t!("clip {len}, render ≈ {time}", len = fmt_dur(length), time = fmt_dur(seconds(&c.cfg, length)))).font(MONO).size(13).color(col(DIM)));
         }
         info = info.push(space::horizontal()).push(text(state).font(MONO_B).size(13).color(col(ACC)));
         let ready = c.st.as_ref().is_some_and(|s| s.ready()) && c.inst.is_none();
@@ -1096,7 +1064,7 @@ mod tests {
                 seen.extend(hits);
             }
         }
-        for want in ["Browse", "Check", "Remove", "Pick(4)", "Pick(9)", "Part(4, 0, 3)", "Part(4, 3, 4)", "Part(4, 0, 4)", "Count(None)", "Count(Some(1))", "Count(Some(2))", "Turn((0, 0))", "Turn((0, 2))", "High(false)", "High(true)", "Blur(0.0)", "Blur(2.5)", "Start",
+        for want in ["Browse", "Check", "Remove", "Pick(4)", "Pick(9)", "CutGaps(true)", "CutGaps(false)", "Count(None)", "Count(Some(1))", "Count(Some(2))", "Turn((0, 0))", "Turn((0, 2))", "High(false)", "High(true)", "Blur(0.0)", "Blur(2.5)", "Start",
             "Play(One)", "Play(Every)", "Play(Split)", "Freeze(false)", "Freeze(true)", "Style(None)", "Style(Some(Build))", "Style(Some(Cubes))", "Which(0)",
             "Mode(ToCsgo)", "Mode(ToCs2)", "Mode(Csgo)", "Size((960, 720))", "Size((1440, 1080))", "Size((1920, 1080))", "Demos(true)",
             "Open(Weapon(7))", "Swap(Weapon(7))", "Open(Weapon(9))", "Open(Knife)", "Open(Gloves)"] {
@@ -1154,13 +1122,22 @@ mod tests {
         let mut app = app();
         let send = |app: &mut App, m| drop(app.cg_update(m));
         let games = |app: &App| app.cg_chain(&app.cg.turns).into_iter().map(|k| k.0).collect::<Vec<_>>();
-        assert_eq!(app.cg_picked().unwrap().0, [vec![1384, 1476, 1576]]);
+        assert_eq!(app.cg_picked().unwrap().0, [vec![1384, 1476, 1576, 3200]]);
         assert_eq!(games(&app).len(), 1);
+        // the last kill comes long after the others: with and without the time between them, the same switch
+        assert!(app.cg.cfg.cut_gaps && app.cg_parts().is_some());
+        send(&mut app, CgMsg::Turn((0, 3)));
+        let two = games(&app);
+        assert_eq!((two.len(), two[1]), (2, (0, 3)));
+        send(&mut app, CgMsg::CutGaps(false));
+        assert_eq!(games(&app), two);
+        send(&mut app, CgMsg::CutGaps(true));
+        send(&mut app, CgMsg::Count(None));
         send(&mut app, CgMsg::Pick(9));
-        assert_eq!(app.cg_picked().unwrap().0, [vec![1384, 1476, 1576], vec![1384, 1384]]);
+        assert_eq!(app.cg_picked().unwrap().0, [vec![1384, 1476, 1576, 3200], vec![1384, 1384]]);
         // there and back
         let auto = games(&app);
-        assert!(auto.len() == 2 && auto[0].0 == 0 && auto[1].0 == 1, "{auto:?}");
+        assert_eq!(auto.len(), 2, "one for every round: {auto:?}");
         send(&mut app, CgMsg::Count(Some(1)));
         assert_eq!(games(&app).len(), 1);
         send(&mut app, CgMsg::Count(None));

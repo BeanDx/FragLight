@@ -202,6 +202,14 @@ pub fn bitrate(res_id: &str) -> (u32, u32) {
 pub const BLUR_SAMPLES: [u32; 3] = [3, 6, 12];
 pub const MAX_REC_FPS: u32 = 960;
 pub const GAP: (u32, u32, u32) = (10, 3, 5);
+
+/// The dead time between two kills that are far apart, its first and last tick. None: they are close together
+pub fn dead_time(a: i64, b: i64) -> Option<(i64, i64)> {
+    const LEAST: i64 = 3;
+    let (from, to) = (a + GAP.1 as i64 * 64, b - GAP.2 as i64 * 64);
+    (b - a > GAP.0 as i64 * 64 && to - from >= LEAST * 64).then_some((from, to))
+}
+
 pub const TAIL_SECS: (u32, u32, u32) = (2, 12, 4);
 
 impl ClipSettings {

@@ -185,7 +185,8 @@ pub fn blend(parts: &[(PathBuf, f64)], step: (f64, f64)) -> Result<Pic, String> 
         out = Some(i);
     }
     let mut out = out.ok_or("nothing to blend")?;
-    if step.0.hypot(step.1) > 2.0 { acc = smear(&acc, out.w, out.h, step); }
+    // longer steps show on thin edges
+    if step.0.hypot(step.1) > 1.2 { acc = smear(&acc, out.w, out.h, step); }
     for (o, a) in out.px.iter_mut().zip(&acc) { *o = SRGB[(a.clamp(0.0, 1.0) * 65535.0 + 0.5) as usize]; }
     Ok(out)
 }

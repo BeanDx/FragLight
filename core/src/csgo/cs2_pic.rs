@@ -253,6 +253,8 @@ pub struct Blur {
     pub dir: PathBuf,
     /// whether a video frame is saved unblurred too, if it is recorded, and the folder for them
     pub sharp: (Vec<bool>, PathBuf),
+    /// how far the picture moves in a video frame because the player turns, pixels to the right and down
+    pub turns: Vec<(f64, f64)>,
 }
 
 /// The next recording's connection; None when the game is done and nobody waits
@@ -274,6 +276,39 @@ struct Sum {
     k: usize,
     light: Vec<f32>,
     weight: f32,
+    /// longest time between two of its recorded frames, in time steps
+    step: i64,
+    /// darkest and brightest value so far. Empty: the gaps between the recorded frames are too short to see
+    range: Vec<[u8; 2]>,
+}
+
+/// Gaps up to this long aren't filled, pixels
+const GAP: f64 = 1.2;
+
+/// Fills the gaps between the recorded frames on a turn: mean of the light along the way of the picture from one frame to
+/// the next. What stood still all the time, the HUD first of all, stays as sharp as it is and isn't smeared into the rest
+fn fill(light: &[f32], range: &[[u8; 2]], (w, h): (usize, usize), (dx, dy): (f64, f64)) -> Vec<f32> {
+    // the picture is dithered: a small difference is none
+    let moved: Vec<f32> = range.chunks_exact(3).map(|p| p.iter().map(|r| r[1] - r[0]).max().map_or(0.0, |d| ((d as f32 - 5.0) / 10.0).clamp(0.0, 1.0))).collect();
+    let n = dx.hypot(dy).ceil().clamp(2.0, 16.0) as i64;
+    let at = |i: i64, d: f64| (d * ((i as f64 + 0.5) / n as f64 - 0.5) + 0.5).floor() as i64;
+    let taps: Vec<(i64, i64)> = (0..n).map(|i| (at(i, dx), at(i, dy))).collect();
+    let mut out = light.to_vec();
+    for y in 0..h {
+        for x in (0..w).filter(|x| moved[y * w + x] > 0.0) {
+            let i = y * w + x;
+            let (mut sum, mut all) = ([0f32; 3], 0f32);
+            for (sx, sy) in &taps {
+                let p = (y as i64 + sy).clamp(0, h as i64 - 1) as usize * w + (x as i64 + sx).clamp(0, w as i64 - 1) as usize;
+                let m = moved[p];
+                all += m;
+                for c in 0..3 { sum[c] += light[p * 3 + c] * m; }
+            }
+            if all <= 0.0 { continue; }
+            for c in 0..3 { out[i * 3 + c] += (sum[c] / all - light[i * 3 + c]) * moved[i]; }
+        }
+    }
+    out
 }
 
 fn add(sums: &mut VecDeque<Sum>, frame: &[u8], (at, step): (i64, i64), unit: i64, blur: f32) {
@@ -282,9 +317,14 @@ fn add(sums: &mut VecDeque<Sum>, frame: &[u8], (at, step): (i64, i64), unit: i64
         let w = weight((at - s.k as i64 * unit) as f32 / unit as f32, blur) * step as f32;
         if w == 0.0 { continue; }
         s.weight += w;
+        s.step = s.step.max(step);
         let lut = DEC.map(|v| v * w);
         s.light.par_chunks_mut(BLOCK).zip(frame.par_chunks(BLOCK)).for_each(|(a, f)| {
             for (a, v) in a.iter_mut().zip(f) { *a += lut[*v as usize]; }
+        });
+        if s.range.is_empty() { continue; }
+        s.range.par_chunks_mut(BLOCK).zip(frame.par_chunks(BLOCK)).for_each(|(r, f)| {
+            for (r, v) in r.iter_mut().zip(f) { *r = [r[0].min(*v), r[1].max(*v)]; }
         });
     }
 }
@@ -329,16 +369,20 @@ pub fn receive(l: TcpListener, b: &Blur, stop: &AtomicBool, done: &AtomicUsize) 
                 if s.read_exact(&mut f).is_err() { break; }
                 done.fetch_add(1, Ordering::Relaxed);
                 while let Some(k) = next.next_if(|k| *k as i64 * unit - half <= at) {
-                    sums.push_back(Sum { k, light: vec![0.0; len], weight: 0.0 });
+                    let turn = b.turns.get(k).map_or(0.0, |t| t.0.hypot(t.1));
+                    let range = if turn * step as f64 / unit as f64 > GAP { vec![[255, 0]; len] } else { Vec::new() };
+                    sums.push_back(Sum { k, light: vec![0.0; len], weight: 0.0, step, range });
                 }
                 while sums.front().is_some_and(|s| s.k as i64 * unit + half <= at) {
                     let Some(s) = sums.pop_front() else { break };
                     if s.weight < whole * 0.9 { log::warn!("cs2: frame {} has only {:.0}% of its exposure", s.k, s.weight / whole * 100.0); }
                     if s.weight <= 0.0 { continue; }
                     let (path, size) = (b.dir.join(format!("{:05}.png", s.k)), b.size);
+                    let way = b.turns.get(s.k).map_or((0.0, 0.0), |t| (t.0 * s.step as f64 / unit as f64, t.1 * s.step as f64 / unit as f64));
                     written.fetch_add(1, Ordering::Relaxed);
                     let _ = tx.send(Box::new(move || {
-                        let px: Vec<u8> = s.light.iter().map(|v| (enc(v / s.weight) * 255.0).round() as u8).collect();
+                        let light = if s.range.is_empty() { s.light } else { fill(&s.light, &s.range, size, way) };
+                        let px: Vec<u8> = light.iter().map(|v| (enc(v / s.weight) * 255.0).round() as u8).collect();
                         save(&path, &px, size, ExtendedColorType::Rgb8)
                     }));
                 }
@@ -370,6 +414,17 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_is_filled_without_the_hud() {
+        // a row with bright lines four pixels apart that came from single frames, and a white letter that stood still
+        let light: Vec<f32> = (0..24).flat_map(|x| [if x == 12 || x % 4 == 1 { 1.0 } else { 0.0 }; 3]).collect();
+        let range: Vec<[u8; 2]> = (0..24).flat_map(|x| [if x == 12 { [255, 255] } else { [0, 255] }; 3]).collect();
+        let out = fill(&light, &range, (24, 1), (4.0, 0.0));
+        assert_eq!(out[12 * 3], 1.0);
+        assert!((3..9).chain(16..21).all(|x| (out[x * 3] - 0.25).abs() < 1e-6), "{out:?}");
+        assert!([10, 11, 13, 14].iter().all(|x| out[x * 3] < 0.4), "the letter has no halo: {out:?}");
+    }
+
+    #[test]
     fn mask_grows_to_a_square() {
         let mut m = vec![false; 9 * 7];
         m[3 * 9 + 1] = true;
@@ -386,7 +441,7 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         // white from 0.75 to 1.25; the first recording has 4 frames per video frame, the second 12
         let takes = vec![(-2 * UNIT, UNIT / 4), (UNIT, UNIT / 12)];
-        let b = Blur { blur: 1.0, unit: UNIT, takes: takes.clone(), frames: vec![0, 1, 2], size: (8, 4), dir: dir.clone(), sharp: ([vec![false], vec![true; 8]].concat(), dir.join("sharp")) };
+        let b = Blur { blur: 1.0, unit: UNIT, takes: takes.clone(), frames: vec![0, 1, 2], size: (8, 4), dir: dir.clone(), sharp: ([vec![false], vec![true; 8]].concat(), dir.join("sharp")), turns: Vec::new() };
         let t = std::thread::spawn(move || {
             for ((first, step), end) in takes.into_iter().zip([UNIT, 4 * UNIT]) {
                 let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();

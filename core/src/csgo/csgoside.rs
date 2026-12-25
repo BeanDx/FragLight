@@ -2,15 +2,18 @@
 // Two passes over the same ticks in one game. "picture": the host watches the bot that plays the player, which gives
 // the exact camera. "hud": the host is the player himself, so the game draws the real HUD, over black and over white.
 // Play::Split keeps the two apart, in clean/ and hudlayer/, for every frame.
-// This order matters: a host who has already played keeps a part of his own eye height and recoil as a spectator.
-// Frames are made while the game still records, and the two are joined at the end.
+// This order matters: a host who has already played keeps a part of his own eye height and recoil as a spectator. So a
+// clip of several moments, which are all recorded in one game, first gets all of its pictures and then every HUD.
+// Frames are made while the game still records. The two are joined behind it, while the next moment is on.
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 
-use super::{FPS, Play, Shot, Step, VIEWMODEL, install, screen, stopped};
+use super::{FPS, Play, Shot, VIEWMODEL, install, screen, stopped};
 
 #[path = "csgo_crosshair.rs"]
 mod crosshair;
@@ -35,15 +38,16 @@ fn recorded(picture: bool, layers: bool) -> &'static [&'static str] {
     }
 }
 
-/// Data folder of the plugin, from the game folder
+/// Data folder of the plugin, from the game folder. Every moment has its own in it, named by its first tick
 const DATA: &str = "addons/sourcemod/data/fragreplay/clip";
 const TICK: f64 = 64.0;
 /// Raw frames in a 60th of a second where motion blur is wanted: in calm moments, and where the camera turns so fast that
-/// the single pictures would show as stripes. The game makes no more than 1000 a second
-const SUB: usize = 8;
-const SUB_FAST: usize = 16;
-/// Longest way of the picture between two raw frames in calm moments, as a part of its width
-const STEP: f64 = 2.0 / 960.0;
+/// the single pictures would show as stripes. They cost most of the time of a recording: about 80 are made in a second.
+/// What is missing between them on a turn is filled in, see `frames::blend`
+const SUB: usize = 6;
+const SUB_FAST: usize = 12;
+/// Longest way of the picture between two raw frames on a turn before there are more of them, as a part of its width
+const STEP: f64 = 8.0 / 1440.0;
 /// Money line of the HUD, x0 y0 x1 y1 in picture heights: the HUD has the same size in 4:3 and 16:9
 const MONEY: [f64; 4] = [0.0, 234.0 / 720.0, 160.0 / 720.0, 266.0 / 720.0];
 /// Ticks recorded before the first frame
@@ -116,14 +120,69 @@ struct Plan<'a> {
     raw: PathBuf,
     /// from this frame on the money of the HUD comes from this layer
     money: Vec<(usize, Pic)>,
-    pool: rayon::ThreadPool,
-    on: Step<'a>,
 }
 
-pub fn record(s: &Shot, on: Step) -> Result<(), String> {
-    if !install::status(&s.csgo.to_string_lossy()).ready() {
+fn threads() -> Result<rayon::ThreadPool, String> {
+    let n = std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2)).clamp(2, 10);
+    rayon::ThreadPoolBuilder::new().num_threads(n).build().map_err(|e| e.to_string())
+}
+
+/// What `record` tells: number of the moment, whether it is the picture pass, percent of it
+pub type On<'a> = &'a (dyn Fn(usize, bool, u64) + Sync);
+
+/// Records moments of the same demo in one game. `done` gets the result of every one, on another thread and as soon as
+/// its files are there. `over` is set when the game is closed; the last ones may still be on their way then
+pub fn record(shots: &[&Shot], on: On, done: &(dyn Fn(usize, Result<(), String>) + Sync), over: &AtomicBool) -> Result<(), String> {
+    let Some(first) = shots.first() else { return Ok(()) };
+    if !install::status(&first.csgo.to_string_lossy()).ready() {
         return Err(t!("the CS:GO tab isn't set up yet: install its parts first").into());
     }
+    let (pool, rest) = (threads()?, threads()?);
+    let data = first.csgo.join("csgo").join(DATA);
+    let _ = fs::remove_dir_all(&data);
+    let mut plans: Vec<Option<Plan>> = shots.iter().enumerate().map(|(i, s)| plan(s).map_err(|e| done(i, Err(e))).ok()).collect();
+    std::thread::scope(|sc| {
+        let (tx, rx) = mpsc::channel::<(usize, Plan)>();
+        sc.spawn(move || {
+            for (i, p) in rx {
+                let r = p.join(&rest);
+                let _ = fs::remove_dir_all(&p.raw);
+                done(i, r);
+            }
+        });
+        let mut game = None;
+        let mut all = || -> Result<(), String> {
+            for picture in [true, false] {
+                for (i, slot) in plans.iter_mut().enumerate() {
+                    let Some(p) = slot else { continue };
+                    let t = std::time::Instant::now();
+                    let res = p.recorded(&mut game, &pool, picture, &|d| on(i, picture, d));
+                    stopped()?;
+                    log::info!("csgo: {} of moment {} in {:.1} s", if picture { "picture" } else { "hud" }, i + 1, t.elapsed().as_secs_f64());
+                    match res {
+                        Ok(()) if picture => {}
+                        Ok(()) => if let Some(p) = slot.take() { let _ = tx.send((i, p)); },
+                        Err(e) => {
+                            if let Some(p) = slot.take() { let _ = fs::remove_dir_all(&p.raw); }
+                            done(i, Err(e));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        let res = all();
+        if let Some(g) = game.take() { g.quit(false); }
+        over.store(true, Ordering::SeqCst);
+        let _ = fs::remove_dir_all(&data);
+        // ends the other thread when it is through
+        drop(tx);
+        for p in plans.iter().flatten() { let _ = fs::remove_dir_all(&p.raw); }
+        res
+    })
+}
+
+fn plan(s: &Shot) -> Result<Plan<'_>, String> {
     if s.map.is_empty() || !s.map.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') { return Err(t!("unknown map {m}", m = s.map)); }
     let data = s.dir.join("data");
     let clip = Clip::read(&data.join("clip.txt"));
@@ -138,19 +197,13 @@ pub fn record(s: &Shot, on: Step) -> Result<(), String> {
     for d in if split { &["raw", "clean", "hudlayer"][..] } else if s.windows.is_empty() { &["raw", "hud"][..] } else { &["raw", "hud", "color", "depth", "hudlayer"] } { fs::create_dir_all(out.join(d)).map_err(|e| e.to_string())?; }
     let to = end.min((ticks * s.fps as i64 / TICK as i64) as usize);
     if from >= to { return Err(t!("the transition starts after the end of the moment").into()); }
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2)).clamp(2, 10);
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(|e| e.to_string())?;
-    let mut p = Plan { s, clip, ticks, speed, from, to, layers: (0..to).map(|k| s.layered(k)).collect(), wanted, out, raw, money: Vec::new(), pool, on };
-    let res = p.passes();
-    let _ = fs::remove_dir_all(&p.raw);
-    let _ = fs::remove_dir_all(s.csgo.join("csgo").join(DATA));
-    res
+    Ok(Plan { s, clip, ticks, speed, from, to, layers: (0..to).map(|k| s.layered(k)).collect(), wanted, out, raw, money: Vec::new() })
 }
 
 /// Copies the exported moment to the plugin and adds what only the CS:GO side needs. Returns how fast
 /// the picture moves on every tick
 fn put_data(s: &Shot, data: &Path, clip: &Clip, end: usize) -> Result<Vec<f64>, String> {
-    let to = s.csgo.join("csgo").join(DATA);
+    let to = s.csgo.join("csgo").join(DATA).join(s.from.to_string());
     let e = |e: std::io::Error| t!("could not write {path}: {e}", path = to.display(), e);
     let _ = fs::remove_dir_all(&to);
     fs::create_dir_all(&to).map_err(e)?;
@@ -253,31 +306,30 @@ fn zero(log: &str) -> Option<f64> {
 }
 
 impl Plan<'_> {
-    fn passes(&mut self) -> Result<(), String> {
-        let mut todo = vec![true, false]; // the picture, then the HUD
+    /// One pass, in the game that is running or in a new one. A game that hangs is started again
+    fn recorded(&mut self, game: &mut Option<Game>, pool: &rayon::ThreadPool, picture: bool, on: &(dyn Fn(u64) + Sync)) -> Result<(), String> {
         let mut tries = 0;
         loop {
-            (self.on)(0, 100);
-            let res = Game::start(self.s).and_then(|g| {
-                let res = self.play(&g, &mut todo);
-                g.quit(matches!(res, Err(Fail::Hung(_))));
-                res
-            });
+            stopped()?;
+            on(0);
+            let res = match game.take().map_or_else(|| Game::start(self.s), Ok) {
+                Ok(g) => {
+                    let res = self.pass(&g, pool, picture, on);
+                    match &res {
+                        Ok(()) => *game = Some(g),
+                        Err(e) => g.quit(matches!(e, Fail::Hung(_))),
+                    }
+                    res
+                }
+                Err(e) => Err(e),
+            };
             match res {
-                Ok(()) => return self.join(),
+                Ok(()) => return Ok(()),
                 Err(Fail::Error(e)) => return Err(e),
                 Err(Fail::Hung(_)) if tries < 2 => tries += 1,
                 Err(Fail::Hung(at)) => return Err(t!("CS:GO stopped answering three times (waiting for {at})", at)),
             }
         }
-    }
-
-    fn play(&mut self, g: &Game, todo: &mut Vec<bool>) -> Result<(), Fail> {
-        while let Some(&picture) = todo.first() {
-            self.pass(g, picture)?;
-            todo.remove(0);
-        }
-        Ok(())
     }
 
     /// First and last frame of every stretch with layers
@@ -328,7 +380,7 @@ impl Plan<'_> {
         self.s.fps as f64
     }
 
-    fn pass(&mut self, g: &Game, picture: bool) -> Result<(), Fail> {
+    fn pass(&mut self, g: &Game, pool: &rayon::ThreadPool, picture: bool, on: &(dyn Fn(u64) + Sync)) -> Result<(), Fail> {
         let name = if picture { "picture" } else { "hud" };
         let raw = self.raw.join(name);
         let _ = fs::remove_dir_all(&raw);
@@ -346,7 +398,7 @@ impl Plan<'_> {
         let start = self.from as i64 * TICK as i64 / self.s.fps as i64;
         // a player outside of the world of this map freezes the game
         let at = g.mark();
-        g.con(&[format!("fr_load {DATA}"), format!("fr_check {start}")], 300)?;
+        g.con(&[format!("fr_load {DATA}/{}", self.s.from), format!("fr_check {start}")], 300)?;
         let log = g.wait("CHECK pov start", at, 60, &mut |_| Ok(0))?;
         let line = log.lines().rfind(|l| l.contains("CHECK pov start")).unwrap_or_default().trim().to_string();
         if !line.ends_with("ok") { log::warn!("{line}"); }
@@ -426,11 +478,11 @@ impl Plan<'_> {
         g.wait("[FR] START", at, 60, &mut |_| Ok(0))?;
         let log = g.wait("FR_DONE", at, 1800, &mut |log| {
             if take.zero.is_none() { take.zero = zero(log); }
-            Ok(self.make(&mut take, picture, false)?)
+            Ok(self.make(&mut take, pool, picture, false, on)?)
         })?;
         g.con(&["host_framerate 0", "fr_at clear", "fr_stop"], 500)?;
         for l in log.lines().filter(|l| l.contains("[FR]") && ["ERROR", "forced", "once more", "END"].iter().any(|k| l.contains(k))) { log::info!("{name}: {}", l.trim()); }
-        self.make(&mut take, picture, true)?;
+        self.make(&mut take, pool, picture, true, on)?;
         if take.next < self.to { return Err(t!("CS:GO recorded only {n} of {all} frames", n = take.next, all = self.to).into()); }
 
         if picture {
@@ -448,17 +500,17 @@ impl Plan<'_> {
     }
 
     /// Makes the clip frames that the recording has by now, returns how many
-    fn make(&self, take: &mut Take, picture: bool, finished: bool) -> Result<usize, String> {
+    fn make(&self, take: &mut Take, pool: &rayon::ThreadPool, picture: bool, finished: bool, on: &(dyn Fn(u64) + Sync)) -> Result<usize, String> {
         take.refresh();
         let half = if picture { self.blur() / 2.0 } else { 0.0 };
         let ready = take.ready(self.to, half, finished)?;
-        for part in ready.chunks(self.pool.current_num_threads()) {
+        for part in ready.chunks(pool.current_num_threads()) {
             stopped()?;
             let t: &Take = take;
-            self.pool.install(|| part.par_iter().try_for_each(|r| if picture { self.picture(t, r) } else { self.hud(t, r) }))?;
+            pool.install(|| part.par_iter().try_for_each(|r| if picture { self.picture(t, r) } else { self.hud(t, r) }))?;
             take.made(part[part.len() - 1].k + 1, half);
-            let done = (take.next - self.from) * 33 / (self.to - self.from);
-            (self.on)(if picture { 25 } else { 60 } + done as u64, 100);
+            // the game starts and the bots get ready in the first part of it
+            on(10 + ((take.next - self.from) * 90 / (self.to - self.from)) as u64);
         }
         Ok(ready.len())
     }
@@ -503,9 +555,8 @@ impl Plan<'_> {
     }
 
     /// hud/ and hudlayer/ from the two passes; clean/ is there already
-    fn join(&self) -> Result<(), String> {
-        (self.on)(94, 100);
-        self.pool.install(|| (self.from..self.to).into_par_iter().try_for_each(|k| {
+    fn join(&self, pool: &rayon::ThreadPool) -> Result<(), String> {
+        pool.install(|| (self.from..self.to).into_par_iter().try_for_each(|k| {
             stopped()?;
             if !self.wanted[k] { return Ok(()); }
             let name = format!("{k:05}.png");
@@ -635,10 +686,11 @@ mod tests {
         };
         let t = std::time::Instant::now();
         let last = std::sync::Mutex::new(100);
-        record(&s, &|d, _| {
+        let on = |_: usize, picture: bool, d: u64| {
             let mut l = last.lock().unwrap();
-            if *l != d { println!("{:6.1} s  {d}%", t.elapsed().as_secs_f64()); *l = d; }
-        }).unwrap();
+            if *l != d { println!("{:6.1} s  picture {picture} {d}%", t.elapsed().as_secs_f64()); *l = d; }
+        };
+        record(&[&s], &on, &|_, r| r.unwrap(), &AtomicBool::new(false)).unwrap();
         println!("{:.1} s", t.elapsed().as_secs_f64());
     }
 }
