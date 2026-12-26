@@ -257,7 +257,7 @@ pub fn valve_recent() -> Result<Vec<ValveMatch>, String> {
 
 // --- download ---
 
-fn replays_dir(cs2: &str) -> Result<PathBuf, String> {
+pub(crate) fn replays_dir(cs2: &str) -> Result<PathBuf, String> {
     let game = Path::new(cs2).ancestors().nth(3).ok_or(t!("No CS2 path"))?;
     let dir = game.join("csgo").join("replays");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -269,7 +269,7 @@ fn valid_url(url: &str) -> bool {
     let host = rest.split('/').next().unwrap_or("");
     host.ends_with(".valve.net") && url.ends_with(".dem.bz2")
 }
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     name.starts_with("match730_") && name.len() < 80 && name.bytes().all(|c| c.is_ascii_digit() || c == b'_' || c.is_ascii_lowercase())
 }
 

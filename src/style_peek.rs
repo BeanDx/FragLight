@@ -22,7 +22,7 @@ const TICK: Duration = Duration::from_millis(33);
 static DATA: &[u8] = include_bytes!("../assets/styles.mjpg");
 static FRAMES: LazyLock<Vec<Range<usize>>> = LazyLock::new(|| split_frames(DATA));
 /// Frames of every style, in the order of the buttons
-const COUNT: [usize; 5] = [71, 50, 56, 51, 58];
+const COUNT: [usize; STYLES.len()] = [71, 71, 50, 56, 51, 58];
 
 const PIC: Size = Size::new(400.0, 224.0);
 const PAD: f32 = 8.0;
@@ -319,9 +319,10 @@ mod tests {
     fn every_style_has_its_frames() {
         assert_eq!(FRAMES.len(), COUNT.iter().sum::<usize>());
         assert_eq!(frames(0), (0, FRAMES.len()));
-        assert_eq!(frames(5), (FRAMES.len() - COUNT[4], COUNT[4]));
+        let n = COUNT.len();
+        assert_eq!(frames(n), (FRAMES.len() - COUNT[n - 1], COUNT[n - 1]));
         let size = |h: Handle| if let Handle::Rgba { width, height, .. } = h { (width, height) } else { (0, 0) };
-        for i in 1..=5 {
+        for i in 1..=n {
             assert_eq!(size(decode(frames(i).0).unwrap()), (PIC.width as u32, PIC.height as u32));
         }
         assert!(decode(FRAMES.len()).is_none());

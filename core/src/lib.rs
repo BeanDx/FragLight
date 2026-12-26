@@ -11,6 +11,7 @@ pub mod cinecam;
 pub mod clip;
 pub mod csgo;
 pub mod demo;
+pub mod demofile;
 pub mod diag;
 pub mod ffmpeg;
 pub mod flyin;

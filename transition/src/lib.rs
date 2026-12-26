@@ -269,7 +269,7 @@ fn render(a: &Args, sound: &Path, progress: &(dyn Fn(u64, u64) + Sync), stop: &A
     let ready = list
         .iter()
         .map(|w| match w.style {
-            Style::Build => Ok(Ready::Build(Box::new(build::Ready::new(w, &|| halt(stop))?))),
+            s if s.arrows() => Ok(Ready::Build(Box::new(build::Ready::new(w, &|| halt(stop))?))),
             _ => Ok(Ready::Fx(fx::Ready::new(w)?)),
         })
         .collect::<Result<Vec<_>, String>>()?;

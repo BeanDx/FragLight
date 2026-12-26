@@ -107,7 +107,7 @@ Seven steps from moments to the finished video: **Moments → Video → Effects 
 
 ### 🕹️ CS2 into CS:GO
 
-The clip starts in CS2 and turns into **CS:GO** on the way: walls, floor, HUD and the gun come apart piece by piece, and the old game is built in their place. The second part is recorded in the real CS:GO, where bots replay the same moment on a local server, with the same view, shots, kills and skins. Five transitions, switches on the kills you choose, split screen, several moments in one clip and music on the beat. Dust2, Mirage, Nuke, Ancient, Anubis and Vertigo fit best.
+The clip starts in CS2 and turns into **CS:GO** on the way: walls, floor, HUD and the gun come apart piece by piece, and the old game is built in their place. The second part is recorded in the real CS:GO, where bots replay the same moment on a local server, with the same view, shots, kills and skins. Six transitions, switches on the kills you choose, split screen, several moments in one clip and music on the beat. Dust2, Mirage, Nuke, Ancient, Anubis and Vertigo fit best.
 
 ### 📹 Bodycam
 
@@ -169,7 +169,7 @@ ReShade (~10 MB) and Source 2 Viewer CLI (~53 MB) get downloaded the first time 
 Grab `FragLight_x.y.z_x64-setup.exe` from [Releases](https://github.com/BeanDx/FragLight/releases) and run it. If you already have FragLight 0.11 or newer, it updates by itself and keeps all your settings, demos and history.
 
 1. Go through the setup wizard (it's in Settings later too).
-2. Drop a `.dem` on the window, or press **open** next to a match on Home.
+2. Drop a `.dem` (or a packed `.dem.zst`, `.dem.gz`, `.dem.bz2`) on the window, or press **open** next to a match on Home.
 3. Pick a player, tick the moments, go through the steps. **3D** on a moment if you want to check it first.
 4. **Start render**, wait until the demo loads in CS2, press **F10**.
 5. Alt-tab away while it records. You'll get a notification, and the clips will be in Highlights.

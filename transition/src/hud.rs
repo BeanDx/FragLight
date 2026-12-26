@@ -55,6 +55,7 @@ pub struct Hud {
     total: f32,
     scale: f32,
     squash: f32,
+    up: bool,
 }
 
 /// stored value -> linear light
@@ -536,7 +537,8 @@ fn find_in(
     Ok((g.into_iter().map(|g| Group { x: g.1 }).collect(), lab))
 }
 
-/// what the plan of the HUD needs; `weapon` = when the weapon goes, `kills` in frames
+/// what the plan of the HUD needs; `weapon` = when the weapon goes, `late` = when the last piece goes, `up` = from the
+/// bottom to the top, `kills` in frames
 pub struct Args<'a> {
     pub src: [Src; 2],
     pub w: usize,
@@ -545,6 +547,8 @@ pub struct Args<'a> {
     pub len: usize,
     pub scale: f32,
     pub weapon: f32,
+    pub late: f32,
+    pub up: bool,
     pub kills: &'a [(f32, usize)],
     pub squash: f32,
 }
@@ -599,26 +603,26 @@ impl Hud {
         }
         let at = |p: &Plate| p.old.map(|i| ga[i].c()).unwrap_or_else(|| gb[p.new.unwrap()].c());
         pl.sort_by(|a, b| b.top.cmp(&a.top).then(at(a).0.total_cmp(&at(b).0)));
-        let (nt, mut it, mut ib) = (pl.iter().filter(|p| p.top).count(), 0, 0);
+        let (nf, mut i0, mut i1) = (pl.iter().filter(|p| p.top != q.up).count(), 0, 0);
         let last = total - 0.63 * q.scale;
         for i in 0..pl.len() {
             let x = at(&pl[i]).0 / fw;
             let p = &mut pl[i];
-            if p.top {
-                p.start = 0.08 + (0.14f32).min(0.5 / nt as f32) * it as f32;
-                it += 1;
-                // upper right: the line of a fresh kill has to be read first
-                if x > 0.55 {
-                    for (k, _) in q.kills {
-                        let k = (k - q.start as f32) / fps;
-                        if k > -1.0 && k < p.start + 0.1 {
-                            p.start = p.start.max(k + 0.45)
-                        }
+            if p.top != q.up {
+                p.start = 0.08 + (0.14f32).min(0.5 / nf as f32) * i0 as f32;
+                i0 += 1
+            } else {
+                p.start = (q.late - 0.24 + 0.05 * i1 as f32).min(q.late + 0.04);
+                i1 += 1
+            }
+            // upper right: the line of a fresh kill has to be read first
+            if p.top && x > 0.55 {
+                for (k, _) in q.kills {
+                    let k = (k - q.start as f32) / fps;
+                    if k > -1.0 && k < p.start + 0.1 {
+                        p.start = p.start.max(k + 0.45)
                     }
                 }
-            } else {
-                p.start = (q.weapon - 0.24 + 0.05 * ib as f32).min(q.weapon + 0.04);
-                ib += 1
             }
             p.start = p.start.min(last).max(0.0)
         }
@@ -633,6 +637,7 @@ impl Hud {
             total,
             scale: q.scale,
             squash: q.squash,
+            up: q.up,
         }))
     }
     /// `full`: with the finished pictures of the games, for places where nothing has changed yet
@@ -653,7 +658,7 @@ impl Hud {
             }
             let y = ((x - 0.16) / 0.27).clamp(0.0, 1.0);
             Err([
-                -0.010 * ramp(x, 0.05, 0.14) + 0.50 * y.powf(2.2),
+                (-0.010 * ramp(x, 0.05, 0.14) + 0.50 * y.powf(2.2)) * if self.up { -1.0 } else { 1.0 },
                 0.10 * s * y.powf(1.5),
                 1.0 - ramp(y, 0.55, 1.0),
                 ramp(x, 0.0, 0.05),
@@ -674,7 +679,7 @@ impl Hud {
                 -0.05 * (1.0 - ramp((u - 0.62) / 0.38, 0.0, 1.0))
             };
             Err([
-                if p.top { -0.16 } else { 0.16 } * k,
+                if p.top && !self.up { -0.16 } else { 0.16 } * k,
                 -0.05 * s * k.max(0.0),
                 ramp(x, 0.31, 0.37),
                 1.0 - ramp(x, 0.50, 0.62),

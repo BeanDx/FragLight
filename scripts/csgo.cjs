@@ -5,6 +5,7 @@
 //   weapons.txt  CS:GO entity classes that frames.bin points to
 //   loadout.txt  skin of every weapon a player has: player, class, paint, seed, wear, StatTrak (-1 without), item index (the model of a knife)
 //   events.txt   shots, hits, kills, reloads, looks at the weapon, grenades with their paths, planting and the bomb
+//   before.bin   what crossed the map in this round before the clip: 28 bytes each, kind (0 standing, 1 ducked, 2 shot, 3 grenade), from, to
 //   clip.txt     what the player's HUD shows: map, score, clock, armor; hand, money and zoom over time
 //   cam.csv      the player's eyes at every frame of the clip, worked out from the demo
 //   cs2.json     player slot, game time minus demo time, kills, crosshair code: for the CS2 recording
@@ -212,6 +213,31 @@ for (const e of booms) {
   if (END[e.k]) best.end = ends[e.k].find((q) => q.entityid === e.entityid && q.tick >= e.tick)?.tick ?? null;
 }
 fl.sort((x, y) => (x.p[0]?.[0] ?? x.boom.tick) - (y.p[0]?.[0] ?? y.boom.tick));
+// ---- the round so far: glass that somebody shot or walked through is broken when the clip starts
+{
+  const way = [], EVERY = 4, span = [];
+  for (let t = roundStart; t < FROM + EVERY; t += EVERY) span.push(Math.min(t, FROM));
+  const shots = new Map();
+  for (const e of evs('weapon_fire')) if (e.tick >= roundStart && e.tick < FROM && !/knife|bayonet|grenade|molotov|flashbang|decoy|c4|taser/.test(e.weapon)) shots.set(e.tick + ' ' + e.user_steamid, 1);
+  const was = new Map(), feet = ['X', 'Y', 'Z', 'is_alive', 'duck_amount'];
+  for (const r of P.parseTicks(demo, feet, span)) {
+    const q = was.get(r.steamid); was.set(r.steamid, r);
+    if (!r.is_alive || r.X == null) continue;
+    const d = q && q.is_alive ? Math.hypot(r.X - q.X, r.Y - q.Y, r.Z - q.Z) : 0;
+    // too far for a step: put somewhere else
+    if (d > 0.5 && d < 100) way.push([r.duck_amount > 0.5 ? 1 : 0, q.X, q.Y, q.Z, r.X, r.Y, r.Z]);
+  }
+  const rad = Math.PI / 180;
+  if (shots.size) for (const r of P.parseTicks(demo, ['X', 'Y', 'Z', 'pitch', 'yaw', DUCK], [...new Set([...shots.keys()].map((k) => +k.split(' ')[0]))])) {
+    if (!shots.has(r.tick + ' ' + r.steamid) || r.X == null) continue;
+    const z = r.Z + 64 + (r[DUCK] || 0), c = Math.cos(r.pitch * rad) * 8192;
+    way.push([2, r.X, r.Y, z, r.X + Math.cos(r.yaw * rad) * c, r.Y + Math.sin(r.yaw * rad) * c, z - Math.sin(r.pitch * rad) * 8192]);
+  }
+  for (const n of fl) for (let i = 1; i < n.p.length && n.p[i][0] < FROM; i++) if (n.p[i][0] >= roundStart) way.push([3, ...n.p[i - 1].slice(1), ...n.p[i].slice(1)]);
+  const b = Buffer.alloc(way.length * 28);
+  way.forEach((w, i) => w.forEach((v, j) => (j ? b.writeFloatLE(v, i * 28 + j * 4) : b.writeInt32LE(v, i * 28))));
+  write('before.bin', b);
+}
 let id = 0;
 for (const n of fl) {
   const s = n.p[0]?.[0] ?? n.boom.tick;

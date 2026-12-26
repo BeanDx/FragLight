@@ -8,10 +8,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject};
-use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, IsHungAppWindow};
+use windows_sys::Win32::System::Threading::{
+    GetProcessIoCounters, GetProcessTimes, IO_COUNTERS, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumChildWindows, EnumWindows, FindWindowW, GetClassNameW, GetWindowThreadProcessId, IsHungAppWindow, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXT,
+};
 
 use super::super::screen::Screen;
 use super::super::{Shot, out_size, stopped};
@@ -49,7 +53,7 @@ const CROSSHAIR: [&str; 4] = ["cl_crosshair", "cl_fixedcrosshairgap", "cl_show_o
 const GRAPHICS: [&str; 5] = ["mat_picmip -1", "csm_quality_level 3", "r_lod 0", "mat_forceaniso 16", "mat_software_aa_strength 0"];
 
 pub enum Fail {
-    /// the game stands still or is gone: worth one more try
+    /// the game stands still or is gone, and why: worth one more try
     Hung(String),
     Error(String),
 }
@@ -144,6 +148,36 @@ fn csgo_pid() -> Option<u32> {
     }
 }
 
+/// What the error box of a process says. The game shows one behind its own window and waits for a click for ever
+fn error_box(pid: u32) -> Option<String> {
+    unsafe extern "system" fn child(w: HWND, out: LPARAM) -> i32 {
+        let mut b = [0u16; 1024];
+        let mut n = 0;
+        unsafe {
+            if SendMessageTimeoutW(w, WM_GETTEXT, b.len(), b.as_mut_ptr() as isize, SMTO_ABORTIFHUNG, 300, &mut n) != 0 {
+                (*(out as *mut Vec<String>)).push(String::from_utf16_lossy(&b[..n.min(b.len())]));
+            }
+        }
+        1
+    }
+    unsafe extern "system" fn top(w: HWND, find: LPARAM) -> i32 {
+        unsafe {
+            let find = &mut *(find as *mut (u32, Vec<String>));
+            let (mut pid, mut class) = (0, [0u16; 8]);
+            GetWindowThreadProcessId(w, &mut pid);
+            let n = GetClassNameW(w, class.as_mut_ptr(), class.len() as i32);
+            if pid != find.0 || String::from_utf16_lossy(&class[..n.max(0) as usize]) != "#32770" { return 1; }
+            find.1.push(String::new());
+            EnumChildWindows(w, Some(child), &mut find.1 as *mut Vec<String> as LPARAM);
+        }
+        0
+    }
+    let mut find = (pid, Vec::new());
+    unsafe { EnumWindows(Some(top), &mut find as *mut (u32, Vec<String>) as LPARAM); }
+    // the longest text is the message, the others are buttons
+    find.1.into_iter().max_by_key(|t: &String| t.len()).map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
 fn connect() -> std::io::Result<TcpStream> {
     TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], PORT)), Duration::from_secs(5))
 }
@@ -185,7 +219,7 @@ impl Game {
             if Instant::now() > end { let _ = restore(false); return Err(t!("CS:GO did not start").into()); }
             pause(250);
         };
-        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
+        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         screen.game(pid);
         let g = Game { pid, process, log, _screen: screen };
         match g.prepare(s, pos) {
@@ -195,7 +229,7 @@ impl Game {
     }
 
     fn prepare(&self, s: &Shot, pos: u64) -> Result<(), Fail> {
-        self.wait("GAME_UI_STATE_INGAME", pos, 180, &mut |_| Ok(0))?;
+        self.wait("GAME_UI_STATE_INGAME", pos, 300, &mut |_| Ok(0))?;
         pause(3000);
         self.con(&["cl_mouseenable 0"], 300)?;
         // closes the team menu, which would cover the HUD
@@ -260,11 +294,25 @@ impl Game {
         }
     }
 
+    /// Processor time in ms and files read and written in 4 KB
+    fn work(&self) -> u64 {
+        let ms = |t: FILETIME| (((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64) / 10_000;
+        unsafe {
+            let (mut t, mut io): ([FILETIME; 4], IO_COUNTERS) = (std::mem::zeroed(), std::mem::zeroed());
+            let [a, b, kernel, user] = &mut t;
+            GetProcessTimes(self.process, a, b, kernel, user);
+            GetProcessIoCounters(self.process, &mut io);
+            ms(t[2]) + ms(t[3]) + (io.ReadTransferCount + io.WriteTransferCount) / 4096
+        }
+    }
+
     /// Waits for a text in the console. `each` gets the console since `pos` and returns how much work it did.
-    /// A game with no console line and no work for 40 s, or a window that doesn't answer for 20 s, hangs
+    /// The game hangs when it shows an error, or when it says nothing and does nothing. A slow computer that is still
+    /// loading gets more time
     pub fn wait(&self, what: &str, pos: u64, sec: u64, each: &mut dyn FnMut(&str) -> Result<usize, Fail>) -> Result<String, Fail> {
         let start = Instant::now();
         let (mut size, mut grew, mut fine) = (0, start, start);
+        let (mut looked, mut work, mut busy) = (start, self.work(), start);
         loop {
             stopped()?;
             let t = self.text(pos);
@@ -272,10 +320,20 @@ impl Game {
             if each(&t)? > 0 || t.len() != size { (size, grew) = (t.len(), Instant::now()); }
             if done { return Ok(t); }
             if !self.frozen() { fine = Instant::now(); }
-            if !self.alive() || grew.elapsed().as_secs() > 40 || fine.elapsed().as_secs() > 20 || start.elapsed().as_secs() > sec {
+            if looked.elapsed().as_millis() > 1000 {
+                if let Some(e) = error_box(self.pid) {
+                    log::warn!("CS:GO shows an error, waiting for {what}: {e}");
+                    return Err(Fail::Hung(e));
+                }
+                let now = self.work();
+                if now.saturating_sub(work) as u128 * 20 > looked.elapsed().as_millis() { busy = Instant::now(); }
+                (looked, work) = (Instant::now(), now);
+            }
+            let [grew_s, fine_s, busy_s] = [grew, fine, busy].map(|t| t.elapsed().as_secs());
+            if !self.alive() || (busy_s > 12 && grew_s.max(fine_s) > 12) || grew_s.max(fine_s) > 90 || start.elapsed().as_secs() > sec {
                 let tail: Vec<&str> = t.lines().rev().filter(|l| !l.trim().is_empty()).take(3).collect();
                 log::warn!("CS:GO stands still, waiting for {what} (running {}, window answers {}): {}", self.alive(), !self.frozen(), tail.join(" < "));
-                return Err(Fail::Hung(what.into()));
+                return Err(Fail::Hung(t!("waiting for {what}", what)));
             }
             pause(100);
         }
@@ -298,6 +356,22 @@ impl Game {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Shows a message box for a moment
+    #[test]
+    #[ignore]
+    fn an_error_box_is_read() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_OK, MessageBoxW, PostMessageW, WM_CLOSE};
+        let wide = |t: &str| t.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let pid = std::process::id();
+        assert_eq!(error_box(pid), None);
+        let shown = std::thread::spawn(move || unsafe { MessageBoxW(std::ptr::null_mut(), wide("ED_Alloc: no free edicts").as_ptr(), wide("Engine Error Test").as_ptr(), MB_OK) });
+        pause(700);
+        let text = error_box(pid);
+        unsafe { PostMessageW(FindWindowW(std::ptr::null(), wide("Engine Error Test").as_ptr()), WM_CLOSE, 0, 0); }
+        shown.join().unwrap();
+        assert_eq!(text.as_deref(), Some("ED_Alloc: no free edicts"));
+    }
 
     #[test]
     fn only_our_settings_return() {

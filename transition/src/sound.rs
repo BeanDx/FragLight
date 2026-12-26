@@ -66,10 +66,10 @@ impl Mix<'_> {
         let mut extra: Stereo = vec![[0.0; 2]; n];
         for c in &self.changes {
             let at = |f: usize| sample(f).min(n);
-            let mut own = if c.style == Style::Build { pieces(c) } else { effects::sound(c.style, c.len as f64 / fps) };
+            let mut own = if c.style.arrows() { pieces(c) } else { effects::sound(c.style, c.len as f64 / fps) };
             own.truncate(n - at(c.start));
             let under = &game[at(c.start)..][..own.len()];
-            if c.style == Style::Build {
+            if c.style.arrows() {
                 duck(&mut own, under, 3.0);
                 let gain = level(LOUDEST - rms(&own[..own.len().min(at(c.len))])).min(1.0);
                 own.iter_mut().flatten().for_each(|x| *x *= gain);

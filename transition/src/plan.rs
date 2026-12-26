@@ -20,6 +20,8 @@ pub struct Plan {
     pub moves: Vec<Move>,
     /// duration of a piece compared with the normal one
     pub scale: f32,
+    /// when the last piece goes
+    pub late: f32,
     /// frames around the kills: nothing moves near the crosshair
     pub quiet: Vec<(f32, f32)>,
 }
@@ -28,12 +30,13 @@ pub struct Plan {
 type Look = (Vec<Option<Sight>>, Vec<f32>);
 
 impl Plan {
-    /// `go` fails when the work has to stop
+    /// `up`: from the ground to the sky; `go` fails when the work has to stop
     pub fn new(
         sides: [&Side; 2],
         src: &[Src; 2],
         rep: &Replay,
         (start, len): (usize, usize),
+        up: bool,
         go: &(dyn Fn() -> Result<(), String> + Sync),
     ) -> Result<Plan, String> {
         let fps = sides[0].clock.fps;
@@ -84,8 +87,8 @@ impl Plan {
             (0..np).map(|p| Seen { cuts: cuts.clone(), s: looks.iter().filter_map(|s| s.0[p]).collect() }).collect();
         let most = |p: usize| looks.iter().map(|s| s.1[p]).fold(0.0, f32::max);
         let cross: Vec<f32> = (0..np).map(most).map(|c| if c > 0.035 { c } else { 0.0 }).collect();
-        let moves = sched::plan(&seg, &seen, total, dur, &quiet_t, &cross, cam(start));
-        Ok(Plan { seg, moves, scale: dur / PIECE, quiet })
+        let moves = sched::plan(&seg, &seen, total, dur, &quiet_t, &cross, cam(start), up);
+        Ok(Plan { seg, moves, scale: dur / PIECE, late: sched::late(total, dur), quiet })
     }
 
     /// what is heard of the pieces

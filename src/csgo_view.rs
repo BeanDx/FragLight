@@ -72,8 +72,9 @@ const MOST: usize = 6;
 const BLUR: [(f32, &str); 4] = [(0.0, "No blur"), (1.0, "Normal"), (2.5, "Very strong"), (4.0, "Insane")];
 
 /// Names of the transitions and what one sees, in the order of the list (assets/styles.mjpg has the same)
-pub(crate) const STYLES: [(Style, &str, &str); 5] = [
+pub(crate) const STYLES: [(Style, &str, &str); 6] = [
     (Style::Build, "Assembly", "Arrows take the map apart and put the other one together"),
+    (Style::Raise, "Assembly upwards", "The map flies up piece by piece, the other one rises out of the ground"),
     (Style::Scan, "Scan", "A wave of light runs through the map and redraws it"),
     (Style::Tiles, "Tiles", "Walls and floors turn over piece by piece"),
     (Style::Gyro, "Gyroscope", "Rings of the picture turn over one after another"),
@@ -87,6 +88,7 @@ enum CEv {
     Moment(usize, usize),
     Share(f32, f32),
     Warn(String),
+    Note(Option<String>),
     Done(Result<String, String>),
     Inst(&'static str, u64, u64),
     InstDone(Result<(), String>),
@@ -154,6 +156,8 @@ pub struct CgUi {
     result: Option<String>,
     err: Option<String>,
     warn: Option<String>,
+    /// what goes on now besides the progress
+    note: Option<String>,
     /// moment that is recorded now, and all
     moment: (usize, usize),
     /// what `run` is about, as a part of the whole render, percent
@@ -172,7 +176,7 @@ pub struct CgUi {
 
 impl Default for CgUi {
     fn default() -> Self {
-        CgUi { cfg: csgo::load_cfg(), peek: Default::default(), st: None, checking: false, inst: None, inst_err: None, run: None, result: None, err: None, warn: None, moment: (0, 1), share: (0.0, 0.0), pick: None, turns: Turns::Auto, which: 0, demos: None, auto: std::env::var("CLIPFORGE_CSGO").ok() }
+        CgUi { cfg: csgo::load_cfg(), peek: Default::default(), st: None, checking: false, inst: None, inst_err: None, note: None, run: None, result: None, err: None, warn: None, moment: (0, 1), share: (0.0, 0.0), pick: None, turns: Turns::Auto, which: 0, demos: None, auto: std::env::var("CLIPFORGE_CSGO").ok() }
     }
 }
 
@@ -444,9 +448,11 @@ impl App {
                 CEv::Moment(i, n) => c.moment = (i, n),
                 CEv::Share(a, b) => c.share = (a, b),
                 CEv::Warn(w) => c.warn = Some(w),
+                CEv::Note(n) => c.note = n,
                 CEv::Done(res) => {
                     log::info!("CS:GO clip: {res:?}");
                     c.run = None;
+                    c.note = None;
                     match res {
                         Ok(f) => c.result = Some(f),
                         Err(e) => c.err = Some(e),
@@ -508,6 +514,7 @@ impl App {
         c.warn = None;
         c.result = None;
         c.moment = (0, 1);
+        c.note = None;
         c.share = (0.0, 0.0);
         c.run = Some(("export", 0, 0));
         if let Ok(mut q) = QUEUE.lock() {
@@ -544,6 +551,7 @@ impl App {
                         push(CEv::Share(from, to));
                     }
                     Ev::Warning(w) => push(CEv::Warn(w)),
+                    Ev::Note(n) => push(CEv::Note(n)),
                 });
                 over.store(true, Ordering::SeqCst);
                 res
@@ -695,7 +703,7 @@ impl App {
             let (_, list) = self.recent_list(|m| map_info(m).is_some(), btns);
             body = body.push(text(t!("Demos on maps that CS:GO has. A file can also be dropped into the window.")).size(13).color(col(DIM))).push(list);
         } else if d.opening.is_some() || map.is_empty() {
-            body = body.push(text(t!("reading the demo...")).font(MONO).size(12).color(col(DIM)));
+            body = body.push(text(if self.demo.unpacking { t!("unpacking...") } else { t!("reading the demo...") }).font(MONO).size(12).color(col(DIM)));
         } else if map_info(&map).is_none() {
             body = body.push(empty(
                 t!("{map} doesn't exist in CS:GO. Open a demo on another map.", map = home::map_name(&map)),
@@ -989,7 +997,7 @@ impl App {
         }).size(12).color(col(DIM)),
         ]
         .spacing(12);
-        if let Some(w) = &c.warn {
+        for w in c.note.iter().chain(&c.warn) {
             body = body.push(text(w.clone()).font(MONO).size(12).color(col(WARN)));
         }
         if let Some(e) = &c.err {
@@ -1065,7 +1073,7 @@ mod tests {
             }
         }
         for want in ["Browse", "Check", "Remove", "Pick(4)", "Pick(9)", "CutGaps(true)", "CutGaps(false)", "Count(None)", "Count(Some(1))", "Count(Some(2))", "Turn((0, 0))", "Turn((0, 2))", "High(false)", "High(true)", "Blur(0.0)", "Blur(2.5)", "Start",
-            "Play(One)", "Play(Every)", "Play(Split)", "Freeze(false)", "Freeze(true)", "Style(None)", "Style(Some(Build))", "Style(Some(Cubes))", "Which(0)",
+            "Play(One)", "Play(Every)", "Play(Split)", "Freeze(false)", "Freeze(true)", "Style(None)", "Style(Some(Build))", "Style(Some(Raise))", "Style(Some(Cubes))", "Which(0)",
             "Mode(ToCsgo)", "Mode(ToCs2)", "Mode(Csgo)", "Size((960, 720))", "Size((1440, 1080))", "Size((1920, 1080))", "Demos(true)",
             "Open(Weapon(7))", "Swap(Weapon(7))", "Open(Weapon(9))", "Open(Knife)", "Open(Gloves)"] {
             assert!(seen.contains(want), "{want} in {seen:?}");
@@ -1213,7 +1221,7 @@ mod tests {
                 over.extend(out.into_iter().filter_map(|m| if let Msg::Peek(PeekMsg::Over(i)) = m { Some((i, at)) } else { None }));
             }
         }
-        for i in 0..6 {
+        for i in 0..=STYLES.len() {
             assert!(over.iter().any(|o| o.0 == Some(i)), "{i} in {over:?}");
         }
         assert_eq!(over.last().unwrap().0, None);
@@ -1223,7 +1231,7 @@ mod tests {
             clipforge_core::i18n::set(clipforge_core::i18n::Lang::Ru);
         }
         let mut t = std::time::Instant::now();
-        for (i, k) in [(4, 71 + 50 + 56 + 20), (5, 71 + 50 + 56 + 51 + 17), (0, 95)] {
+        for (i, k) in [(2, 71 + 30), (5, 71 + 71 + 50 + 56 + 20), (6, 71 + 71 + 50 + 56 + 51 + 17), (0, 95)] {
             app.peek_shot(k);
             // the row may have other widths in this language: look for the button again
             let mut ui = UserInterface::build(app.csgo_page(), size, cache, &mut r);

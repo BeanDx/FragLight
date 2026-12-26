@@ -130,9 +130,12 @@ fn threads() -> Result<rayon::ThreadPool, String> {
 /// What `record` tells: number of the moment, whether it is the picture pass, percent of it
 pub type On<'a> = &'a (dyn Fn(usize, bool, u64) + Sync);
 
+/// Says that the game has to start again, or that it runs again
+pub type Note<'a> = &'a (dyn Fn(Option<String>) + Sync);
+
 /// Records moments of the same demo in one game. `done` gets the result of every one, on another thread and as soon as
 /// its files are there. `over` is set when the game is closed; the last ones may still be on their way then
-pub fn record(shots: &[&Shot], on: On, done: &(dyn Fn(usize, Result<(), String>) + Sync), over: &AtomicBool) -> Result<(), String> {
+pub fn record(shots: &[&Shot], on: On, note: Note, done: &(dyn Fn(usize, Result<(), String>) + Sync), over: &AtomicBool) -> Result<(), String> {
     let Some(first) = shots.first() else { return Ok(()) };
     if !install::status(&first.csgo.to_string_lossy()).ready() {
         return Err(t!("the CS:GO tab isn't set up yet: install its parts first").into());
@@ -156,7 +159,7 @@ pub fn record(shots: &[&Shot], on: On, done: &(dyn Fn(usize, Result<(), String>)
                 for (i, slot) in plans.iter_mut().enumerate() {
                     let Some(p) = slot else { continue };
                     let t = std::time::Instant::now();
-                    let res = p.recorded(&mut game, &pool, picture, &|d| on(i, picture, d));
+                    let res = p.recorded(&mut game, &pool, picture, &|d| on(i, picture, d), note);
                     stopped()?;
                     log::info!("csgo: {} of moment {} in {:.1} s", if picture { "picture" } else { "hud" }, i + 1, t.elapsed().as_secs_f64());
                     match res {
@@ -208,7 +211,7 @@ fn put_data(s: &Shot, data: &Path, clip: &Clip, end: usize) -> Result<Vec<f64>, 
     let _ = fs::remove_dir_all(&to);
     fs::create_dir_all(&to).map_err(e)?;
     let read = |f: &str| fs::read(data.join(f)).map_err(|e| t!("the exported moment has no {f}: {e}", f, e));
-    for f in ["players.txt", "weapons.txt", "loadout.txt"] { fs::write(to.join(f), read(f)?).map_err(e)?; }
+    for f in ["players.txt", "weapons.txt", "loadout.txt", "before.bin"] { fs::write(to.join(f), read(f)?).map_err(e)?; }
     // The replay goes on behind the last frame, for the money. It must not find anything there: the clip may end
     // because the player dies, and his own death freezes the game
     let ticks = (end as i64 * TICK as i64 + s.fps as i64 - 1) / s.fps as i64;
@@ -307,7 +310,7 @@ fn zero(log: &str) -> Option<f64> {
 
 impl Plan<'_> {
     /// One pass, in the game that is running or in a new one. A game that hangs is started again
-    fn recorded(&mut self, game: &mut Option<Game>, pool: &rayon::ThreadPool, picture: bool, on: &(dyn Fn(u64) + Sync)) -> Result<(), String> {
+    fn recorded(&mut self, game: &mut Option<Game>, pool: &rayon::ThreadPool, picture: bool, on: &(dyn Fn(u64) + Sync), note: Note) -> Result<(), String> {
         let mut tries = 0;
         loop {
             stopped()?;
@@ -324,10 +327,16 @@ impl Plan<'_> {
                 Err(e) => Err(e),
             };
             match res {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if tries > 0 { note(None); }
+                    return Ok(());
+                }
                 Err(Fail::Error(e)) => return Err(e),
-                Err(Fail::Hung(_)) if tries < 2 => tries += 1,
-                Err(Fail::Hung(at)) => return Err(t!("CS:GO stopped answering three times (waiting for {at})", at)),
+                Err(Fail::Hung(why)) if tries < 2 => {
+                    tries += 1;
+                    note(Some(t!("CS:GO got stuck ({why}). I start it again, try {n} of 3. What is recorded already stays.", why, n = tries + 1)));
+                }
+                Err(Fail::Hung(why)) => return Err(t!("CS:GO got stuck three times ({why})", why)),
             }
         }
     }
@@ -690,7 +699,7 @@ mod tests {
             let mut l = last.lock().unwrap();
             if *l != d { println!("{:6.1} s  picture {picture} {d}%", t.elapsed().as_secs_f64()); *l = d; }
         };
-        record(&[&s], &on, &|_, r| r.unwrap(), &AtomicBool::new(false)).unwrap();
+        record(&[&s], &on, &|n| println!("{n:?}"), &|_, r| r.unwrap(), &AtomicBool::new(false)).unwrap();
         println!("{:.1} s", t.elapsed().as_secs_f64());
     }
 }

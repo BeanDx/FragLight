@@ -1,6 +1,7 @@
 // The transition with the arrows: the map is cut into pieces, they slide away one after another and the pieces of the
 // other game fall into their places.
 use crate::prep::Prep;
+use crate::style::Style;
 use crate::{BATCH, Put, Window, blur, compose, gpu, halt, hud, plan};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -19,7 +20,8 @@ impl Ready {
     /// `go` fails when the work has to stop
     pub fn new(w: &Window, go: &(dyn Fn() -> Result<(), String> + Sync)) -> Result<Ready, String> {
         let src = w.src.map(|s| s.clone());
-        let plan = plan::Plan::new(w.sides, &src, w.rep, (w.start, w.len), go)?;
+        let up = w.style == Style::Raise;
+        let plan = plan::Plan::new(w.sides, &src, w.rep, (w.start, w.len), up, go)?;
         go()?;
         let hud = hud::Hud::open(hud::Args {
             src,
@@ -29,6 +31,8 @@ impl Ready {
             len: w.len,
             scale: plan.scale,
             weapon: plan.moves[plan.seg.weapon as usize].start,
+            late: plan.late,
+            up,
             kills: &w.rep.kills,
             squash: w.squash(),
         })?;

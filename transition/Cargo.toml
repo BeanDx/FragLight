@@ -1,6 +1,6 @@
 [package]
 name = "clipforge-transition"
-version = "0.29.1"
+version = "0.30.0"
 edition = "2024"
 
 # Joins two recordings of the same moment (CS2 and CS:GO) into one video: in the transition the first

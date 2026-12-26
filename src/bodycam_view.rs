@@ -1025,7 +1025,9 @@ impl App {
 
         // open demo
         if let Some(path) = d.opening.as_ref().or(d.parsed.as_ref().map(|p| &p.path)) {
-            let sub = if d.opening.is_some() {
+            let sub = if d.opening.is_some() && d.unpacking {
+                t!("unpacking...").to_string()
+            } else if d.opening.is_some() {
                 t!("opening...").to_string()
             } else {
                 format!("{} · {} · {}", if map.is_empty() { "...".into() } else { home::map_name(&map) }, clipforge_core::i18n::plural(players.len() as u64, "{n} player", "{n} players"), clipforge_core::i18n::plural(clips.len() as u64, "{n} moment", "{n} moments"))
@@ -1042,6 +1044,10 @@ impl App {
                 border: Border { color: col(LINE_HI), width: 1.0, radius: 10.0.into() },
                 ..Default::default()
             }));
+        }
+
+        if let Some(e) = &d.error {
+            body = body.push(text(e.clone()).font(MONO).size(12).color(col(RED)));
         }
 
         if !open {

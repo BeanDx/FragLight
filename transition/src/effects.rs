@@ -48,7 +48,7 @@ pub fn sound(style: Style, secs: f64) -> Stereo {
     let mut rng = Rng(0x9E3779B97F4A7C15);
     let r = &mut rng;
     match style {
-        Style::Build => {}
+        Style::Build | Style::Raise => {}
         Style::Scan => {
             put(&mut s, &whoosh(secs * 0.95, 500.0, 5200.0, 0.55, r), 0.0, 0.5, 0.16);
             for (f, p) in [(196.0, 0.25), (294.0, 0.75), (392.0, 0.5)] {

@@ -2,6 +2,7 @@
 use crate::{App, H, Msg, blocking, ca, col, fade, home, mix, white};
 use crate::{ACC, DIM, LINE, LINE_HI, MONO, MONO_B, RED, TEXT, UI_M};
 use clipforge_core::archive::{self, Added, Demo};
+use clipforge_core::demofile;
 use clipforge_core::util::Local;
 use iced::widget::{Space, column, container, mouse_area, operation, row, text, text_input};
 use iced::{Background, Border, Color, Element, Length, Padding, Task, mouse};
@@ -14,6 +15,8 @@ const ADD: usize = usize::MAX; // H::Arc id of the "add" button
 pub enum AMsg {
     Pick,
     Picked(Vec<String>),
+    /// every file as a plain .dem, or why it couldn't be unpacked
+    Unpacked(Vec<Result<String, String>>),
     Added(Box<Added>),
     Open(String),
     Rename(String),
@@ -32,6 +35,9 @@ pub struct ArcUi {
     renaming: Option<String>,
     draft: String,
     importing: bool,
+    unpacking: bool,
+    /// came while others were being added
+    queue: Vec<String>,
     msg: Option<(usize, Vec<String>)>,
     pub drop_over: bool,
     drop_buf: Vec<String>,
@@ -58,14 +64,19 @@ impl App {
     }
 
     fn arc_import(&mut self, paths: Vec<String>) -> Task<Msg> {
-        let paths: Vec<String> = paths.into_iter().filter(|p| p.to_lowercase().ends_with(".dem")).collect();
-        if paths.is_empty() || self.arc.importing {
+        let paths: Vec<String> = paths.into_iter().filter(|p| demofile::is_demo(p)).collect();
+        if paths.is_empty() {
+            return Task::none();
+        }
+        if self.arc.importing {
+            self.arc.queue.extend(paths);
             return Task::none();
         }
         self.arc.importing = true;
+        self.arc.unpacking = paths.iter().any(|p| demofile::is_packed(p));
         self.arc.msg = None;
-        let list = self.arc.list.clone();
-        Task::perform(blocking(move || archive::add(list, paths)), |a| Msg::Archive(AMsg::Added(Box::new(a))))
+        let cs2 = self.cs2_path();
+        Task::perform(blocking(move || paths.iter().map(|p| demofile::open_demo(p, cs2.as_deref())).collect()), |v| Msg::Archive(AMsg::Unpacked(v)))
     }
 
     /// Title from the field: empty or equal to the file name means no custom title
@@ -86,7 +97,7 @@ impl App {
                 return Task::perform(
                     blocking(|| {
                         rfd::FileDialog::new()
-                            .add_filter("CS2 demo", &["dem"])
+                            .add_filter("CS2 demo", &demofile::EXTS)
                             .pick_files()
                             .unwrap_or_default()
                             .into_iter()
@@ -97,12 +108,36 @@ impl App {
                 );
             }
             AMsg::Picked(v) => return self.arc_import(v),
+            AMsg::Unpacked(v) => {
+                self.arc.unpacking = false;
+                let (mut paths, mut errs) = (Vec::new(), Vec::new());
+                for r in v {
+                    match r {
+                        Ok(p) => paths.push(p),
+                        Err(e) => errs.push(e),
+                    }
+                }
+                // the list as it is now: unpacking takes a while
+                let list = self.arc.list.clone();
+                let add = move || {
+                    let mut a = archive::add(list, paths);
+                    a.bad.extend(errs);
+                    a
+                };
+                return Task::perform(blocking(add), |a| Msg::Archive(AMsg::Added(Box::new(a))));
+            }
             AMsg::Added(a) => {
                 let Added { list, added, bad } = *a;
                 self.arc.importing = false;
                 self.arc.list = list;
-                self.arc.msg = Some((added, bad));
+                // one message for everything that was added in a row
+                let (n, mut errs) = self.arc.msg.take().unwrap_or_default();
+                errs.extend(bad);
                 self.arc_save();
+                let queue = std::mem::take(&mut self.arc.queue);
+                let next = self.arc_import(queue);
+                self.arc.msg = Some((n + added, errs));
+                return next;
             }
             AMsg::Open(path) => {
                 let open = self.demo_open(path);
@@ -132,7 +167,7 @@ impl App {
             }
             AMsg::FlushDrop => {
                 let mut paths = std::mem::take(&mut self.arc.drop_buf);
-                paths.retain(|p| p.to_lowercase().ends_with(".dem"));
+                paths.retain(|p| demofile::is_demo(p));
             // a single demo opens right away, a batch goes to the archive
                 if paths.len() == 1 {
                     let open = self.demo_open(paths.remove(0));
@@ -154,7 +189,7 @@ impl App {
         let mut body = column![].spacing(14);
         body = body.push(
             row![
-            self.chip_btn(H::Arc(ADD, 0), if a.importing { t!("adding...") } else { t!("+ add demos") }, Msg::Archive(AMsg::Pick)),
+            self.chip_btn(H::Arc(ADD, 0), if a.unpacking { t!("unpacking...") } else if a.importing { t!("adding...") } else { t!("+ add demos") }, Msg::Archive(AMsg::Pick)),
                 text(t!("you can pick several at once or drop a bunch into the window")).font(MONO).size(12).color(col(DIM)),
             ]
             .spacing(14)
@@ -289,7 +324,7 @@ impl App {
         let hint = container(
             column![
                 text(t!("Drop to add to the archive")).font(UI_M).size(20).color(Color::WHITE),
-                text(t!("only .dem files, a whole batch is fine")).font(MONO).size(12).color(col(DIM)),
+                text(t!(".dem files, packed .dem.zst, .gz and .bz2 too, a whole batch is fine")).font(MONO).size(12).color(col(DIM)),
             ]
             .spacing(8)
             .align_x(iced::Alignment::Center),

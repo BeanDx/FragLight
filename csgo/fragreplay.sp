@@ -22,8 +22,8 @@
 #define F_PLANT 128
 #define C4 49                   // item definition index
 
-enum { ST_IDLE, ST_KICK, ST_ADD, ST_RESTART, ST_READY, ST_PLAY };
-char g_stName[][] = { "idle", "kicking bots", "adding bots", "restarting round", "ready", "playing" };
+enum { ST_IDLE, ST_CLEAR, ST_KICK, ST_ADD, ST_RESTART, ST_READY, ST_PLAY };
+char g_stName[][] = { "idle", "clearing the map", "kicking bots", "adding bots", "restarting round", "ready", "playing" };
 enum { EV_HURT, EV_KILL, EV_BOMB };
 enum { ND_SMOKE, ND_FIRE, ND_FLASH, ND_HE, ND_DECOY };
 char g_ndName[][] = { "smoke", "fire", "flash", "he", "decoy" };
@@ -104,6 +104,8 @@ char g_kName[][] = { "weapon_bayonet","weapon_knife_css","weapon_knife_flip","we
 int g_wClip[] = { 7,30,20,20,30,30,10,25,20,35,100,30,30,50,30,25,7,64,5,150,7,18,1,13,30,30,8,13,20,30,10,0,0,0,0,0,0,0,0,0,25,12,12,8 };
 
 bool g_air;
+ArrayList g_way;                      // what crossed the map in this round before t=0: WAY_*, from, to
+ArrayList g_panes;                    // breakable things that have to go: entity reference, tick
 ArrayList g_jumps;                    // ticks on which the POV leaps over a wall of this map, see Walls
 bool g_stand;                         // no run-up before t=0, there is a wall in the way
 ConVar cv_posmode, cv_thresh, cv_preroll, cv_floor, cv_hurt, cv_force, cv_elapsed, cv_hidebot, cv_debug, cv_stats, cv_bomb, cv_lag, cv_aircam, cv_scoreT, cv_scoreCT, cv_host, cv_money, cv_skins, cv_phase;
@@ -143,6 +145,7 @@ int g_base, g_t, g_t0, g_ts;           // replay tick = server tick - g_base; g_
 bool g_playing, g_ended;
 int g_shotPos[MAXP], g_expect[MAXP], g_fired[MAXP], g_retry[MAXP], g_relPos[MAXP];
 int g_cmdTick[MAXP], g_traceTick[MAXP], g_switchWait[MAXP], g_noGive[MAXP];
+int g_handed[MAXP];                    // reference of what a player got last while the replay runs
 float g_lift[MAXP]; int g_btn[MAXP], g_oldBtn[MAXP];
 int g_plantAt[MAXP]; bool g_planted[MAXP];   // start of a planting that goes on at t=0; his bomb is on the ground
 int g_killIdx = -1;
@@ -182,7 +185,7 @@ public void OnPluginStart()
 	g_frames = new ArrayList(sizeof(Frame)); g_events = new ArrayList(sizeof(Event_t)); g_nades = new ArrayList(sizeof(Nade));
 	g_load = new ArrayList(sizeof(Loadout)); g_at = new ArrayList(sizeof(At)); g_paint = new ArrayList(); g_eye = new ArrayList(); g_fov = new ArrayList();
 	for (int p = 0; p < MAXP; p++) { g_shots[p] = new ArrayList(sizeof(Shot)); g_reloads[p] = new ArrayList(); }
-	g_hand = new ArrayList(sizeof(Hand)); g_jumps = new ArrayList();
+	g_hand = new ArrayList(sizeof(Hand)); g_jumps = new ArrayList(); g_way = new ArrayList(7); g_panes = new ArrayList(2);
 
 	HookEvent("player_death", Ev_Death, EventHookMode_Pre);
 	HookEvent("weapon_fire", Ev_Fire);
@@ -355,6 +358,9 @@ public Action Cmd_Load(int args)
 	}
 	LoadEvents();
 	Walls();
+	g_way.Clear();
+	f = Open("before.bin");
+	if (f != null) { any way[7]; while (f.Read(way, 7, 4) == 7) g_way.PushArray(way); delete f; }
 	PrintToServer("[FR] loaded: %d players (pov %d), %d ticks, %d hits/kills/bomb events, %d grenades", g_np, g_pov, g_nt, g_events.Length, g_nades.Length);
 	return Plugin_Handled;
 }
@@ -470,17 +476,26 @@ int CountBots(int team)
 }
 int Need(int team) { int n; for (int p = 0; p < g_np; p++) if (g_team[p] == team && !(g_hostPov && p == g_pov)) n++; return n; }
 
+// What an earlier replay left on the map. A body that is still drawn when its bot leaves makes the graphics card hang
+void Leftovers()
+{
+	int max = GetMaxEntities(); char n[40];
+	for (int i = MaxClients + 1; i < max; i++) if (IsValidEntity(i)) {
+		GetEntityClassname(i, n, sizeof(n));
+		if (StrContains(n, "_projectile") > 0 || StrEqual(n, "inferno") || StrEqual(n, "cs_ragdoll") || StrEqual(n, "planted_c4") || (StrContains(n, "weapon_") == 0 && GetEntPropEnt(i, Prop_Send, "m_hOwnerEntity") <= 0)) RemoveEntity(i);
+	}
+}
 public Action Cmd_Setup(int args)
 {
 	if (g_nt < 1) { Err("nothing loaded, use fr_load <dir> first"); return Plugin_Handled; }
 	if (MaxClients < g_np + 1) { Err("only %d slots, %d are needed: start the game with -maxplayers_override 16", MaxClients, g_np + 1); return Plugin_Handled; }
 	g_playing = false; ClearBots();
-	g_state = ST_KICK; g_stTick = GetGameTickCount();
+	g_state = ST_CLEAR; g_stTick = GetGameTickCount();
+	Leftovers();
 	ApplyCvars();
 	int h = Host();
 	g_hostPov = cv_host.BoolValue && h;
 	if (h && GetClientTeam(h) != CS_TEAM_SPECTATOR) ChangeClientTeam(h, CS_TEAM_SPECTATOR);
-	Set("bot_quota", "0"); ServerCommand("bot_kick");
 	PrintToServer("[FR] setup started");
 	return Plugin_Handled;
 }
@@ -488,6 +503,7 @@ void SetupTick()
 {
 	int age = GetGameTickCount() - g_stTick;
 	switch (g_state) {
+		case ST_CLEAR: if (age > 16) { Set("bot_quota", "0"); ServerCommand("bot_kick"); g_state = ST_KICK; g_stTick = GetGameTickCount(); }
 		case ST_KICK: {
 			if (CountBots(0) == 0 && age > 16) { g_state = ST_ADD; g_stTick = GetGameTickCount(); }
 			else if (age > 640) { Err("old bots do not leave"); g_state = ST_IDLE; }
@@ -514,13 +530,13 @@ void Assign()
 		if (IsFakeClient(i) == host || (!host && GetClientTeam(i) != g_team[p])) continue;
 		if (host) {
 			ChangeClientTeam(i, g_team[p]);
-			SDKUnhook(i, SDKHook_OnTakeDamage, Hk_Damage); SDKUnhook(i, SDKHook_TraceAttack, Hk_Trace); SDKUnhook(i, SDKHook_WeaponCanUse, Hk_CanUse);
+			SDKUnhook(i, SDKHook_OnTakeDamage, Hk_Damage); SDKUnhook(i, SDKHook_TraceAttack, Hk_Trace); SDKUnhook(i, SDKHook_WeaponCanUse, Hk_CanUse); SDKUnhook(i, SDKHook_WeaponDrop, Hk_Drop);
 			SDKUnhook(i, SDKHook_PreThink, Hk_PreThink); SDKUnhook(i, SDKHook_PostThink, Hk_PostThink); SDKUnhook(i, SDKHook_PostThinkPost, Hk_PostThinkPost);
 		}
 		g_bot[p] = GetClientUserId(i); g_idx[i] = p;
 		if (!host) SetClientName(i, g_name[p]);
 		SDKHook(i, SDKHook_OnTakeDamage, Hk_Damage); SDKHook(i, SDKHook_TraceAttack, Hk_Trace);
-		SDKHook(i, SDKHook_WeaponCanUse, Hk_CanUse);
+		SDKHook(i, SDKHook_WeaponCanUse, Hk_CanUse); SDKHook(i, SDKHook_WeaponDrop, Hk_Drop);
 		SDKHook(i, SDKHook_PreThink, Hk_PreThink); SDKHook(i, SDKHook_PostThink, Hk_PostThink); SDKHook(i, SDKHook_PostThinkPost, Hk_PostThinkPost);
 	}
 	ServerCommand("mp_warmup_end; mp_restartgame 1");
@@ -570,6 +586,24 @@ public Action Hk_Trace(int v, int &att, int &infl, float &dmg, int &type, int &a
 	return Plugin_Continue;
 }
 public Action Hk_CanUse(int c, int w) { return g_giving ? Plugin_Continue : Plugin_Handled; }
+// the game takes the bomb out of the hands of a bot on some bomb sites, on every tick again: he keeps it as long as the demo says so
+public Action Hk_Drop(int c, int w)
+{
+	int p = g_idx[c];
+	if (!g_playing || p < 0 || w <= 0 || !IsPlayerAlive(c) || GetClientHealth(c) <= 0 || Def(w) != C4) return Plugin_Continue;
+	Frame f; f = g_cur[p];
+	return (f.flags & F_ALIVE) && f.wpn >= 0 && g_wDef[f.wpn] == C4 ? Plugin_Handled : Plugin_Continue;
+}
+// Gives a weapon during the replay. What he got before and did not keep goes away: the game ends with an error when
+// it has more than 2048 things
+int HandOver(int p, int c, int w)
+{
+	int old = g_handed[p] ? EntRefToEntIndex(g_handed[p]) : -1;
+	if (old > MaxClients && Def(old) == g_wDef[w] && GetEntPropEnt(old, Prop_Send, "m_hOwnerEntity") <= 0) RemoveEntity(old);
+	int e = Give(p, c, w);
+	g_handed[p] = e > 0 ? EntIndexToEntRef(e) : 0;
+	return e;
+}
 
 public Action Ev_Death(Event e, const char[] name, bool nb)
 {
@@ -841,6 +875,75 @@ public Action Cmd_Check(int args)
 	return Plugin_Handled;
 }
 
+// ---- window glass, vent covers and the like. The demo does not tell when one breaks, but nobody can be where a whole one is.
+// fr_setup restarts the round, which makes all of them whole again.
+enum { WAY_STAND, WAY_DUCK, WAY_SHOT, WAY_NADE };
+#define PANES 256
+// Whether something on its way from a to b runs into the thing. What a body only stands on does not count
+bool Touches(int ent, int way, const float a[3], const float b[3], float r)
+{
+	float mn[3], mx[3]; mn[0] = -r; mn[1] = -r; mx[0] = r; mx[1] = r;
+	if (way == WAY_NADE) { mn[2] = -r; mx[2] = r; } else { mn[2] = 8.0; mx[2] = way == WAY_DUCK ? 46.0 : 64.0; }
+	TR_ClipRayHullToEntity(a, b, mn, mx, MASK_ALL, ent);
+	return TR_DidHit() || TR_StartSolid();
+}
+bool Walks(int ent, int p, int t, float r)
+{
+	Frame f, q; g_frames.GetArray(t * g_np + p, f); g_frames.GetArray((t > 0 ? t - 1 : 0) * g_np + p, q);
+	return (f.flags & F_ALIVE) && (q.flags & F_ALIVE) && Touches(ent, f.duck > 0.5 ? WAY_DUCK : WAY_STAND, q.pos, f.pos, r);
+}
+bool Near(const float a[3], const float b[3], const float mn[3], const float mx[3])
+{
+	for (int k = 0; k < 3; k++) if ((a[k] < mn[k] && b[k] < mn[k]) || (a[k] > mx[k] && b[k] > mx[k])) return false;
+	return true;
+}
+public bool Tr_Shot(int ent, int mask, ArrayList broken) { return ent == 0 || (ent > MaxClients && broken.FindValue(ent) < 0); }
+void Panes()
+{
+	g_panes.Clear();
+	static int id[PANES], hp[PANES]; static float mn[PANES][3], mx[PANES][3];
+	ArrayList broken = new ArrayList();
+	int n; float a[3], b[3], o[3], turn[3]; any way[7]; Frame f;
+	for (int e = -1; n < PANES && (e = FindEntityByClassname(e, "func_breakable*")) != -1; n++) {
+		id[n] = e; hp[n] = GetEntProp(e, Prop_Data, "m_iHealth");
+		GetEntPropVector(e, Prop_Send, "m_vecOrigin", o); GetEntPropVector(e, Prop_Send, "m_vecMins", a); GetEntPropVector(e, Prop_Send, "m_vecMaxs", b);
+		GetEntPropVector(e, Prop_Data, "m_angRotation", turn);
+		// one that is turned: as far as it can reach; and room for a body
+		float far = GetVectorLength(a) > GetVectorLength(b) ? GetVectorLength(a) : GetVectorLength(b); bool turned = GetVectorLength(turn) != 0.0;
+		for (int k = 0; k < 3; k++) { mn[n][k] = o[k] + (turned ? -far : a[k]) - (k < 2 ? 18.0 : 72.0); mx[n][k] = o[k] + (turned ? far : b[k]) + (k < 2 ? 18.0 : 4.0); }
+	}
+	for (int i = 0; n > 0 && i < g_way.Length; i++) {
+		g_way.GetArray(i, way); for (int k = 0; k < 3; k++) { a[k] = way[1 + k]; b[k] = way[4 + k]; }
+		int what = way[0];
+		if (what != WAY_SHOT) {
+			for (int j = 0; j < n; j++) if (id[j] > 0 && Near(a, b, mn[j], mx[j]) && Touches(id[j], what, a, b, what == WAY_NADE ? 2.0 : 10.0)) { Gone(id[j], g_ts, broken); id[j] = 0; }
+			continue;
+		}
+		// a bullet flies on through what it breaks
+		for (int k = 0; k < 8; k++) {
+			TR_TraceRayFilter(a, b, MASK_SHOT, RayType_EndPoint, Tr_Shot, broken);
+			int j, hit = TR_DidHit() ? TR_GetEntityIndex() : 0; if (hit <= 0) break;
+			while (j < n && id[j] != hit) j++;
+			if (j == n || (hp[j] -= 25) > 0) break;
+			TR_GetEndPosition(a); Gone(hit, g_ts, broken); id[j] = 0;
+		}
+	}
+	for (int t = 0; n > 0 && t < g_nt; t++) for (int p = 0; p < g_np; p++) {
+		g_frames.GetArray(t * g_np + p, f); if (!(f.flags & F_ALIVE)) continue;
+		for (int j = 0; j < n; j++) if (id[j] > 0 && Near(f.pos, f.pos, mn[j], mx[j]) && Walks(id[j], p, t, 10.0)) {
+			int first = t; while (first > 0 && t - first < 32 && Walks(id[j], p, first - 1, 18.0)) first--;
+			Gone(id[j], first > 0 ? first : g_ts, broken); id[j] = 0;
+		}
+	}
+	delete broken;
+}
+void Gone(int ent, int t, ArrayList broken)
+{
+	int v[2]; v[0] = EntIndexToEntRef(ent); v[1] = t; g_panes.PushArray(v); broken.Push(ent);
+	float o[3]; GetEntPropVector(ent, Prop_Send, "m_vecOrigin", o);
+	PrintToServer("[FR] pane at %.0f %.0f %.0f %s t=%d", o[0], o[1], o[2], t == g_ts ? "is broken from" : "breaks at", t);
+}
+
 // ------------------------------------------------------------------ play
 public Action Cmd_Play(int args)
 {
@@ -862,17 +965,13 @@ public Action Cmd_Play(int args)
 	}
 	Event_t e;
 	for (int i = 0; i < g_events.Length; i++) { g_events.GetArray(i, e); e.done = e.t < g_ts && e.type != EV_BOMB; g_events.SetArray(i, e); }
-	int max = GetMaxEntities(); char n[40];
-	for (int i = MaxClients + 1; i < max; i++) if (IsValidEntity(i)) {
-		GetEntityClassname(i, n, sizeof(n));
-		if (StrContains(n, "_projectile") > 0 || StrEqual(n, "inferno") || StrEqual(n, "cs_ragdoll") || StrEqual(n, "planted_c4") || (StrContains(n, "weapon_") == 0 && GetEntPropEnt(i, Prop_Send, "m_hOwnerEntity") <= 0)) RemoveEntity(i);
-	}
+	Leftovers();
 	Hand h; g_handPos = 0; g_seq = -1; g_unlook = 1 << 28;
 	while (g_handPos < g_hand.Length) { g_hand.GetArray(g_handPos, h); if (h.t >= g_ts) break; g_handPos++; }
 	Frame f; float ang[3];
 	for (int p = 0; p < g_np; p++) {
 		int c = Bot(p); if (!c) { Err("bot of player %d is missing, run fr_setup", p); return Plugin_Handled; }
-		g_shotPos[p] = 0; g_relPos[p] = 0; g_expect[p] = 0; g_fired[p] = 0; g_retry[p] = 0; g_cmdTick[p] = -100000; g_switchWait[p] = 0; g_noGive[p] = -100000; g_lift[p] = 0.0; g_zoom[p] = 0; g_planted[p] = false;
+		g_shotPos[p] = 0; g_relPos[p] = 0; g_expect[p] = 0; g_fired[p] = 0; g_retry[p] = 0; g_cmdTick[p] = -100000; g_switchWait[p] = 0; g_noGive[p] = -100000; g_handed[p] = 0; g_lift[p] = 0.0; g_zoom[p] = 0; g_planted[p] = false;
 		Shot s;
 		while (g_shotPos[p] < g_shots[p].Length) { g_shots[p].GetArray(g_shotPos[p], s); if (s.t >= g_ts) break; g_shotPos[p]++; }
 		while (g_relPos[p] < g_reloads[p].Length && g_reloads[p].Get(g_relPos[p]) < g_ts) g_relPos[p]++;
@@ -895,6 +994,7 @@ public Action Cmd_Play(int args)
 	ServerCommand("r_cleardecals");
 	if (cv_scoreT.IntValue >= 0) { CS_SetTeamScore(2, cv_scoreT.IntValue); SetTeamScore(2, cv_scoreT.IntValue); }
 	if (cv_scoreCT.IntValue >= 0) { CS_SetTeamScore(3, cv_scoreCT.IntValue); SetTeamScore(3, cv_scoreCT.IntValue); }
+	Panes();
 	a_n = 0; a_err = 0.0; a_errMax = 0.0; g_late = 0; ResetStats();
 	g_playing = true; g_ended = false; g_state = ST_PLAY; g_t = g_ts - 1;
 	PrintToServer("[FR] play from t=%d (simulated from t=%d), server tick of t=0 is %d", g_t0, g_ts, g_base);
@@ -946,6 +1046,10 @@ public void OnGameFrame()
 		g_at.GetArray(i, a); if (a.t != t) continue;
 		PrintToServer("[FR] at t=%d server tick %d time %.4f: %s", t, GetGameTickCount(), GetGameTime(), a.cmd);
 		ServerCommand("%s", a.cmd);
+	}
+	for (int i = g_panes.Length - 1; i >= 0; i--) if (g_panes.Get(i, 1) <= t) {
+		int e = EntRefToEntIndex(g_panes.Get(i)); if (e > 0) AcceptEntityInput(e, "Break");
+		g_panes.Erase(i);
 	}
 	if (t == g_t0) PrintToServer("[FR] START t=%d server tick %d time %.4f", t, GetGameTickCount(), GetGameTime());
 	if (t == g_nt && !g_ended) { g_ended = true; Summary(); }
@@ -1070,7 +1174,7 @@ void Drive(int c, int p, int &buttons, int &impulse, float vel[3], float angles[
 	// the weapon of this frame
 	if (f.wpn >= 0) {
 		int e = FindWeapon(c, f.wpn);
-		if (e < 0 && !(g_wSlot[f.wpn] == 3 && g_t < g_noGive[p])) { e = Give(p, c, f.wpn); Dbg("player %d picks up %s", p, g_wName[f.wpn]); }
+		if (e < 0 && !(g_wSlot[f.wpn] == 3 && g_t < g_noGive[p])) { e = HandOver(p, c, f.wpn); Dbg("player %d picks up %s", p, g_wName[f.wpn]); }
 		if (e > 0 && e != act) {
 			weapon = e;
 			if (++g_switchWait[p] == 1) Dbg("player %d switches to %s", p, g_wName[f.wpn]);

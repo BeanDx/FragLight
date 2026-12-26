@@ -322,6 +322,8 @@ pub enum Ev {
     Share(f32, f32),
     Progress(&'static str, u64, u64),
     Warning(String),
+    /// a line for as long as it is true, or nothing any more
+    Note(Option<String>),
 }
 
 pub fn cancel() {
@@ -707,7 +709,7 @@ fn run(j: Job, on: &(dyn Fn(Ev) + Sync)) -> Result<String, String> {
                 if last.lock().unwrap().replace(w) != Some(w) { step(w, games[k]); }
                 on(Ev::Progress("csgo", d, 100));
             };
-            csgoside::record(&list, &pass, &|k, res| finish(games[k], res), &over)
+            csgoside::record(&list, &pass, &|n| on(Ev::Note(n)), &|k, res| finish(games[k], res), &over)
         })?;
         stopped()?;
     }
@@ -1175,6 +1177,7 @@ mod tests {
             Ev::Moment(i, n) => println!("{:6.1} s  moment {} of {n}", t.elapsed().as_secs_f32(), i + 1),
             Ev::Share(from, to) => println!("{:6.1} s  {from:.0}..{to:.0}%", t.elapsed().as_secs_f32()),
             Ev::Warning(w) => println!("{:6.1} s  warning: {w}", t.elapsed().as_secs_f32()),
+            Ev::Note(n) => println!("{:6.1} s  note: {n:?}", t.elapsed().as_secs_f32()),
         });
         println!("{:6.1} s  {res:?}", t.elapsed().as_secs_f32());
         assert!(std::path::Path::new(&res.unwrap()).exists());

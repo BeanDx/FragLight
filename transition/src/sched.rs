@@ -55,29 +55,48 @@ pub fn hash(i: usize, s: u32) -> f32 {
     (h & 0xffffff) as f32 / 16777216.0
 }
 
-/// share of walls and boxes that go along X or Y instead of Z
+/// when the weapon goes if it is the first one
+const FIRST: f32 = 0.02;
+/// share of walls and boxes that go along X or Y instead of Z, on the way down
 const SIDEWAYS: f32 = 0.22;
-/// `quiet`: (from, to, share per piece inside the crosshair area at that time)
-pub fn plan(seg: &Seg, seen: &[Seen], total: f32, dur: f32, quiet: &[(f32, f32)], cross: &[f32], cam0: &Cam) -> Vec<Move> {
+
+/// when the last piece goes
+pub fn late(total: f32, dur: f32) -> f32 {
+    total - dur * 0.66 / 0.62 - 0.02
+}
+
+/// `quiet`: (from, to), `cross`: share of every piece inside the crosshair area at that time, `up`: from the ground to
+/// the sky, with the weapon as the first one instead of the last
+pub fn plan(
+    seg: &Seg,
+    seen: &[Seen],
+    total: f32,
+    dur: f32,
+    quiet: &[(f32, f32)],
+    cross: &[f32],
+    cam0: &Cam,
+    up: bool,
+) -> Vec<Move> {
     let np = seg.pieces.len();
     let wpn = seg.weapon as usize;
     let amax: Vec<f32> =
         seen.iter().map(|s| s.s.iter().filter(|q| q.t >= -0.05 && q.t <= total).map(|q| q.area).fold(0.0, f32::max)).collect();
     let show: Vec<usize> = (0..np).filter(|i| *i != wpn && amax[*i] > 0.0015).collect();
     let mean = show.iter().map(|i| amax[*i].sqrt()).sum::<f32>() / show.len().max(1) as f32;
-    // without a weapon at the end (scope) there is nothing to wait for
-    let armed = seen[wpn].at(total - dur).is_some_and(|q| q.area > 0.0015);
-    let end = if armed { total - dur - 0.17 } else { total - dur - 0.03 };
+    // without a weapon at its end of the transition (scope) there is nothing to wait for
+    let armed = seen[wpn].at(if up { FIRST } else { total - dur }).is_some_and(|q| q.area > 0.0015);
+    let begin = if up && armed { FIRST + 0.11 } else { 0.035 };
+    let end = if armed && !up { total - dur - 0.17 } else { total - dur - 0.03 };
     // a jump of the zoom: what is much bigger after it waits for it, what is gone after it may leave with it
     let cuts = &seen[0].cuts;
     let next = |t: f32| cuts.iter().copied().find(|c| *c > t);
     let first: Vec<f32> = seen.iter().map(|s| s.s.iter().filter(|q| q.area > 0.0015).map(|q| q.t).fold(1e9, f32::min)).collect();
-    // the piece at the top that can be seen now goes next; what is about to leave the view hurries
+    // the piece at the top (or at the bottom) that can be seen now goes next; what is about to leave the view hurries
     let sim = |step: f32| -> (f32, Vec<Option<f32>>) {
         let mut st: Vec<Option<f32>> = vec![None; np];
         let mut late = vec![false; np];
         let mut idle = false;
-        let mut t = 0.035f32;
+        let mut t = begin;
         let mut left = show.clone();
         while !left.is_empty() && t < total * 2.0 {
             let mut vis: Vec<(usize, f32, f32)> = left
@@ -125,14 +144,15 @@ pub fn plan(seg: &Seg, seen: &[Seen], total: f32, dur: f32, quiet: &[(f32, f32)]
                     } else {
                         last
                     };
-                    let mut k = 0.55 * r as f32 / n
+                    let (r, y) = if up { (n - r as f32, 1.0 - y) } else { (r as f32, *y) };
+                    let mut k = 0.55 * r / n
                         + 0.45 * (1.0 - y)
                         + 0.10 * hash(*i, 7)
                         + 0.7
                             * (1.0 - (last - t) / if cross[*i] > 0.0 { 0.25 } else { 0.7 }).clamp(0.0, 1.0)
                             * (last < total - 0.1) as i32 as f32;
                     if *z >= 1e5 {
-                        k += 1.0
+                        k += if up { -1.0 } else { 1.0 }
                     }
                     (k, *i)
                 })
@@ -191,7 +211,7 @@ pub fn plan(seg: &Seg, seen: &[Seen], total: f32, dur: f32, quiet: &[(f32, f32)]
             let p: &Piece = &seg.pieces[i];
             let shown = if i == wpn { armed } else { st[i].is_some() };
             let start = if i == wpn {
-                total - dur * 0.66 / 0.62 - 0.02
+                if up { FIRST } else { late(total, dur) }
             } else {
                 st[i].unwrap_or_else(|| {
                     // the zoom takes it out of the picture before its turn comes: it stays what it is
@@ -219,8 +239,8 @@ pub fn plan(seg: &Seg, seen: &[Seen], total: f32, dur: f32, quiet: &[(f32, f32)]
                 y: 0.5,
             });
             let floor = p.kind == Kind::Plane && p.n.z > 0.75;
-            let (mut axis, mut sign) = (2, -1.0);
-            if (p.kind == Kind::Plane && !floor || p.kind == Kind::Object) && hash(i, 3) < SIDEWAYS {
+            let (mut axis, mut sign) = (2, if up { 1.0 } else { -1.0 });
+            if !up && (p.kind == Kind::Plane && !floor || p.kind == Kind::Object) && hash(i, 3) < SIDEWAYS {
                 let a = if p.n.x.abs() < p.n.y.abs() { 0 } else { 1 };
                 axis = a;
                 let e = [Vec3::X, Vec3::Y][a];
@@ -337,7 +357,7 @@ impl Move {
         } else {
             0.8
         } * sh;
-        // walls come from above behind the old ones, floors and the weapon rise from below
+        // walls follow the old ones, from above or out of the ground; floors and the weapon always rise from below
         let from = if self.floor || self.kind == Kind::Weapon {
             -[Vec3::Z, Vec3::Y][(self.kind == Kind::Weapon) as usize]
         } else {

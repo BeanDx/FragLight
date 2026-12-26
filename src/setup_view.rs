@@ -389,7 +389,7 @@ impl App {
             }
             SuMsg::PickDemo => {
                 return Task::perform(
-                    blocking(|| rfd::FileDialog::new().add_filter("CS2 demo", &["dem"]).pick_file().map(|p| p.to_string_lossy().into_owned())),
+                    blocking(|| rfd::FileDialog::new().add_filter("CS2 demo", &clipforge_core::demofile::EXTS).pick_file().map(|p| p.to_string_lossy().into_owned())),
                     |p| Msg::Setup(SuMsg::Demo(p)),
                 );
             }
@@ -401,7 +401,9 @@ impl App {
                     return Task::none();
                 }
                 self.setup.test = Test::Reading;
-                return Task::perform(blocking(move || clipforge_core::setup::test_source(&path).map(Src)), |r| Msg::Setup(SuMsg::TestReady(Box::new(r))));
+                let cs2 = self.cs2_path();
+                let read = move || clipforge_core::setup::test_source(&clipforge_core::demofile::open_demo(&path, cs2.as_deref())?).map(Src);
+                return Task::perform(blocking(read), |r| Msg::Setup(SuMsg::TestReady(Box::new(r))));
             }
             SuMsg::TestReady(r) => {
                 if self.setup.test != Test::Reading {
@@ -807,7 +809,7 @@ impl App {
                 let r = &self.rend;
                 let phase = r.overlay.as_ref().map(|o| o.phase);
                 let title = if s.test == Test::Reading {
-                    t!("Reading the demo...").to_string()
+                    if self.chosen_demo().is_some_and(|p| clipforge_core::demofile::is_packed(&p)) { t!("Unpacking and reading the demo...") } else { t!("Reading the demo...") }.to_string()
                 } else if !r.stage.is_empty() {
                     r.stage.clone()
                 } else if let Some((what, got, total)) = &r.download {

@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -235,7 +234,7 @@ fn mtime(p: &Path) -> u64 {
 }
 
 // FACEIT demo name: 1-<uuid>-1-1.dem[.zst|.gz] → (.dem name, compression)
-fn faceit_name(file: &str) -> Option<(String, &'static str)> {
+pub(crate) fn faceit_name(file: &str) -> Option<(String, &'static str)> {
     let low = file.to_ascii_lowercase();
     let (stem, kind) = if let Some(s) = low.strip_suffix(".dem.zst") { (s, "zst") }
         else if let Some(s) = low.strip_suffix(".dem.gz") { (s, "gz") }
@@ -247,22 +246,6 @@ fn faceit_name(file: &str) -> Option<(String, &'static str)> {
     let uuid_ok = b.len() >= 38 && stem.starts_with("1-") && b[2..38].iter().enumerate()
         .all(|(i, c)| if [8, 13, 18, 23].contains(&i) { *c == b'-' } else { c.is_ascii_hexdigit() });
     uuid_ok.then(|| (format!("{stem}.dem"), kind))
-}
-
-fn unpack(src: &Path, kind: &str, dst: &Path) -> io::Result<()> {
-    let tmp = dst.with_extension("dem.part");
-    {
-        let f = io::BufReader::new(fs::File::open(src)?);
-        let mut out = io::BufWriter::new(fs::File::create(&tmp)?);
-        let mut r: Box<dyn Read> = match kind {
-            "zst" => Box::new(ruzstd::decoding::StreamingDecoder::new(f).map_err(|e| io::Error::other(e.to_string()))?),
-            "gz" => Box::new(flate2::read::GzDecoder::new(f)),
-            _ => Box::new(f),
-        };
-        io::copy(&mut r, &mut out)?;
-        out.flush()?;
-    }
-    fs::rename(&tmp, dst).inspect_err(|_| { let _ = fs::remove_file(&tmp); })
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -295,14 +278,15 @@ pub fn faceit_import(cs2: String) -> Result<Vec<Imported>, String> {
         // files only: the unpacker may have left a folder with the demo's name
         if !e.file_type().is_ok_and(|t| t.is_file()) { continue; }
         let p = e.path();
-        let Some((name, kind)) = p.file_name().and_then(|n| n.to_str()).and_then(faceit_name) else { continue };
+        let Some((name, _)) = p.file_name().and_then(|n| n.to_str()).and_then(faceit_name) else { continue };
         let t = mtime(&p);
             // still downloading, or old
         if now.saturating_sub(t) < 2000 || now.saturating_sub(t) > 3 * 86_400_000 { continue; }
         let dst = replays.join(&name);
+        let _one = crate::demofile::lock();
         if fs::metadata(&dst).is_ok_and(|m| m.len() > 0) { continue; }
         // one broken file doesn't stop the rest
-        match unpack(&p, kind, &dst) {
+        match crate::demofile::unpack(&p, &dst) {
             Ok(()) => out.push(Imported { fixed: fix_chicken(&dst), path: dst.to_string_lossy().into_owned() }),
             Err(e) => errs.push(t!("couldn't unpack {name}: {e}", name, e)),
         }
@@ -334,40 +318,5 @@ mod tests {
         assert_eq!(rating(0, 0, 0, 0.0, 0), 0.0);
         let s = serde_json::json!({ "Kills": "20", "Deaths": "22", "Assists": "10", "ADR": "80.8", "Score": "13 / 16" });
         assert_eq!(stats_of(&s).unwrap().rounds, 29);
-    }
-
-    #[test]
-    fn unpacks() {
-        let dir = std::env::temp_dir().join("cf-faceit-test");
-        let _ = fs::create_dir_all(&dir);
-        let data = b"PBDEMS2\0 hello demo ".repeat(5000);
-        let gz = dir.join("a.dem.gz");
-        let mut e = flate2::write::GzEncoder::new(fs::File::create(&gz).unwrap(), flate2::Compression::fast());
-        e.write_all(&data).unwrap();
-        e.finish().unwrap();
-        let zst = dir.join("b.dem.zst");
-        fs::write(&zst, ruzstd::encoding::compress_to_vec(&data[..], ruzstd::encoding::CompressionLevel::Fastest)).unwrap();
-        for (src, kind) in [(gz, "gz"), (zst, "zst")] {
-            let dst = dir.join(format!("out-{kind}.dem"));
-            unpack(&src, kind, &dst).unwrap();
-            assert_eq!(fs::read(&dst).unwrap(), data);
-        }
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
-
-#[cfg(test)]
-mod real_file {
-    // real FACEIT demo: CF_ZST=path\to\file.dem.zst cargo test --lib real_zst -- --ignored
-    #[test]
-    #[ignore]
-    fn real_zst() {
-        let src = std::path::PathBuf::from(std::env::var("CF_ZST").unwrap());
-        let dst = std::path::PathBuf::from(std::env::var("CF_OUT").unwrap());
-        super::unpack(&src, "zst", &dst).unwrap();
-        let mut head = [0u8; 8];
-        std::io::Read::read_exact(&mut std::fs::File::open(&dst).unwrap(), &mut head).unwrap();
-        assert_eq!(&head, b"PBDEMS2\0");
-        println!("{} bytes", std::fs::metadata(&dst).unwrap().len());
     }
 }

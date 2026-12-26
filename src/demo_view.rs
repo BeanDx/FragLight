@@ -3,7 +3,7 @@
 // you switched away from stay in the reel).
 use crate::{App, H, Msg, blocking, ca, col, fade, home, mix, white};
 use crate::{ACC, DIM, LINE, LINE_HI, MONO, MONO_B, RED, TEAL, TEXT, UI_M};
-use clipforge_core::{archive, reel};
+use clipforge_core::{archive, demofile, reel};
 use clipforge_core::demo::{self, Clip, INFO_V, Parsed};
 use iced::widget::{Space, column, container, mouse_area, row, space, text};
 use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Task, Vector, mouse};
@@ -46,6 +46,7 @@ pub enum DMsg {
     Pick,
     Picked(Option<String>),
     Open(String),
+    Unpacked(u64, Result<String, String>),
     Parsed(u64, Result<Box<(Parsed, Option<Value>)>, String>),
     Info(u64, String, Result<Box<Value>, String>),
     Player(String),
@@ -76,7 +77,9 @@ pub struct DemoUi {
     pub parsed: Option<Parsed>,
     /// the demo being opened right now: the previous one is no longer shown
     pub opening: Option<String>,
-    error: Option<String>,
+    /// it came packed and is being unpacked first
+    pub unpacking: bool,
+    pub error: Option<String>,
     fix_note: Option<String>,
     pub info: Option<Value>,
     info_busy: bool,
@@ -102,6 +105,7 @@ impl Default for DemoUi {
             req: 0,
             parsed: None,
             opening: None,
+            unpacking: false,
             error: None,
             fix_note: None,
             info: None,
@@ -242,22 +246,31 @@ impl App {
         self.demo.player.clone()
     }
 
-    /// Open a demo: parsing runs in the background, meanwhile its name and a placeholder are shown
+    /// Open a demo: parsing runs in the background, meanwhile its name and a placeholder are shown.
+    /// A packed one is unpacked first and comes back here as a .dem
     pub(crate) fn demo_open(&mut self, path: String) -> Task<Msg> {
-        if !path.to_lowercase().ends_with(".dem") {
+        if !demofile::is_demo(&path) {
             return Task::none();
         }
-        self.carry(&path);
+        let packed = demofile::is_packed(&path);
+        if !packed {
+            self.carry(&path);
+        }
         let d = &mut self.demo;
         d.req += 1;
         d.error = None;
         d.fix_note = None;
         d.adding = false;
         d.opening = Some(path.clone());
+        d.unpacking = packed;
         d.chooser = false;
         d.query.clear();
         d.all_recent = false;
         let req = d.req;
+        if packed {
+            let cs2 = self.cs2_path();
+            return Task::perform(blocking(move || demofile::open_demo(&path, cs2.as_deref())), move |r| Msg::Demo(DMsg::Unpacked(req, r)));
+        }
         Task::perform(
             blocking(move || {
                 // 1.5/2 s padding: the before/after settings are applied when the job is built (core::job)
@@ -284,24 +297,40 @@ impl App {
         let _ = reel::save(&d.reel);
     }
 
+    fn demo_failed(&mut self, e: String) -> Task<Msg> {
+        self.demo.error = Some(e);
+        // the CS:GO tab shows the error above its list of demos
+        if self.tab == crate::tab::CSGO { Task::done(Msg::Cg(crate::csgo_view::CgMsg::Demos(true))) } else { Task::none() }
+    }
+
     pub(crate) fn demo_update(&mut self, m: DMsg) -> Task<Msg> {
         self.now = Instant::now();
         match m {
             DMsg::Pick => {
                 return Task::perform(
-                    blocking(|| rfd::FileDialog::new().add_filter("CS2 demo", &["dem"]).pick_file().map(|p| p.to_string_lossy().into_owned())),
+                    blocking(|| rfd::FileDialog::new().add_filter("CS2 demo", &demofile::EXTS).pick_file().map(|p| p.to_string_lossy().into_owned())),
                     |p| Msg::Demo(DMsg::Picked(p)),
                 );
             }
             DMsg::Picked(Some(p)) | DMsg::Open(p) => return self.demo_open(p),
             DMsg::Picked(None) => {}
+            DMsg::Unpacked(req, r) => {
+                if req != self.demo.req {
+                    return Task::none();
+                }
+                self.demo.opening = None;
+                return match r {
+                    Ok(p) => self.demo_open(p),
+                    Err(e) => self.demo_failed(e),
+                };
+            }
             DMsg::Parsed(req, r) => {
                 if req != self.demo.req {
                     return Task::none();
                 }
                 self.demo.opening = None;
                 match r {
-                    Err(e) => self.demo.error = Some(e),
+                    Err(e) => return self.demo_failed(e),
                     Ok(b) => {
                         let (p, cached) = *b;
                         let d = &mut self.demo;
@@ -545,7 +574,7 @@ impl App {
         let mut body = column![].spacing(10);
         if let Some(path) = &d.opening {
             let map = self.arc.list.iter().find(|a| a.path.eq_ignore_ascii_case(path)).map(|a| a.map().to_string()).unwrap_or_default();
-            let sub = if map.is_empty() { t!("opening...").to_string() } else { format!("{} · {}", home::map_name(&map), t!("opening...")) };
+            let sub = if d.unpacking { t!("unpacking...").to_string() } else if map.is_empty() { t!("opening...").to_string() } else { format!("{} · {}", home::map_name(&map), t!("opening...")) };
             let info = column![text(self.demo_title(path)).font(MONO_B).size(16).color(Color::WHITE), text(sub).font(MONO).size(12).color(col(ACC))].spacing(6);
             body = body.push(self.loaded_box(info.into(), false, true));
         } else if let Some(p) = &d.parsed {
@@ -576,7 +605,7 @@ impl App {
         if let Some(e) = &d.error {
             body = body.push(text(e.clone()).font(MONO).size(12).color(col(RED)));
         }
-        let meta = if loaded { t!("loaded") } else if d.opening.is_some() { t!("reading...") } else { t!("waiting") };
+        let meta = if loaded { t!("loaded") } else if d.opening.is_some() && d.unpacking { t!("unpacking...") } else if d.opening.is_some() { t!("reading...") } else { t!("waiting") };
         self.card(t!("Demo file"), meta.into(), body, Length::Fill)
     }
 
@@ -585,7 +614,7 @@ impl App {
         let h = self.hv(H::Dm(HV_FILE)).max(self.arc.drop_over as u8 as f32);
         let inner = column![
             text(t!("Drop a .dem file here")).font(UI_M).size(18).color(Color::WHITE),
-            text(t!("or click to pick a file. Highlights are found automatically. Recent demos are below.")).size(13.5).color(col(DIM)),
+            text(t!("or click to pick a file, a packed .dem.zst is fine too. Highlights are found automatically. Recent demos are below.")).size(13.5).color(col(DIM)),
         ]
         .spacing(6)
         .align_x(iced::Alignment::Center);
@@ -653,6 +682,10 @@ impl App {
         let shown = if d.all_recent || !q.is_empty() { total } else { total.min(RECENT) };
 
         let mut body = column![].spacing(12);
+        // the Demo tab has it in the file card
+        if let Some(e) = d.error.as_ref().filter(|_| self.tab != crate::tab::DEMO) {
+            body = body.push(text(e.clone()).font(MONO).size(12).color(col(RED)));
+        }
         if self.arc.list.is_empty() {
             body = body.push(text(t!("The archive is empty for now: demos you open show up here so you can reopen them in one click.")).size(13.5).color(col(DIM))).push(btn);
             return (t!("archive is empty").into(), body.into());
@@ -1151,4 +1184,28 @@ fn equal_rows(items: Vec<Element<'_, Msg>>, per: usize) -> Element<'_, Msg> {
 
 fn hoverable<'a>(e: impl Into<Element<'a, Msg>>, id: H, msg: Msg) -> Element<'a, Msg> {
     mouse_area(e).on_press(msg).on_enter(Msg::Hover(id, true)).on_exit(Msg::Hover(id, false)).interaction(mouse::Interaction::Pointer).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_demo_is_unpacked_first() {
+        let mut app = App::new().0;
+        app.tab = crate::tab::DEMO;
+        drop(app.demo_open("C:/dl/notes.zip".into()));
+        assert!(app.demo.opening.is_none());
+        drop(app.demo_open("C:/dl/a.dem.zst".into()));
+        assert!(app.demo.unpacking && app.demo.opening.as_deref() == Some("C:/dl/a.dem.zst"));
+        let req = app.demo.req;
+        drop(app.demo_update(DMsg::Unpacked(req, Ok("C:/dl/a.dem".into()))));
+        assert!(!app.demo.unpacking && app.demo.opening.as_deref() == Some("C:/dl/a.dem"));
+        // another demo was opened meanwhile: the old answer doesn't count
+        drop(app.demo_update(DMsg::Unpacked(req, Err("late".into()))));
+        assert!(app.demo.error.is_none() && app.demo.opening.is_some());
+        drop(app.demo_open("C:/dl/b.dem.bz2".into()));
+        drop(app.demo_update(DMsg::Unpacked(app.demo.req, Err("damaged".into()))));
+        assert!(app.demo.opening.is_none() && app.demo.error.as_deref() == Some("damaged"));
+    }
 }

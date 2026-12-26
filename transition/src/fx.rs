@@ -45,7 +45,7 @@ struct Sub {
 
 fn number(s: Style) -> f32 {
     match s {
-        Style::Build => 0.0,
+        Style::Build | Style::Raise => 0.0,
         Style::Scan => 1.0,
         Style::Tiles => 2.0,
         Style::Gyro => 3.0,
