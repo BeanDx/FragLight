@@ -9,7 +9,7 @@
 //   clip.txt     what the player's HUD shows: map, score, clock, armor; hand, money and zoom over time
 //   cam.csv      the player's eyes at every frame of the clip, worked out from the demo
 //   cs2.json     player slot, game time minus demo time, kills, crosshair code: for the CS2 recording
-// Prints one JSON line: map, frames at 60 fps, ticks of the player's kills, tick of the player's death.
+// Prints one JSON line: map, frames at 60 fps, ticks of the player's kills, tick of the player's death and of the scoreboard at the end of a half.
 const fs = require("fs");
 const path = require("path");
 const P = require("@laihoe/demoparser2");
@@ -101,7 +101,7 @@ players.forEach((p, k) => {
 // ---- events
 const ev = [], add = (tick, ...x) => ev.push([tick - FROM, ...x]);
 const EVENTS = ['round_freeze_end', 'weapon_fire', 'player_hurt', 'player_death', 'weapon_reload', 'bomb_beginplant', 'bomb_abortplant', 'bomb_planted', 'bomb_defused', 'bomb_exploded',
-  'smokegrenade_detonate', 'smokegrenade_expired', 'inferno_startburn', 'inferno_expire', 'flashbang_detonate', 'hegrenade_detonate', 'decoy_detonate'];
+  'smokegrenade_detonate', 'smokegrenade_expired', 'inferno_startburn', 'inferno_expire', 'flashbang_detonate', 'hegrenade_detonate', 'decoy_detonate', 'announce_phase_end'];
 const all = Object.groupBy(P.parseEvents(demo, EVENTS, [], []), (e) => e.event_name);
 const evs = (n) => all[n] || [];
 const roundStart = Math.max(0, ...evs('round_freeze_end').map((e) => e.tick).filter((t) => t <= FROM));
@@ -307,4 +307,6 @@ write('cs2.json', JSON.stringify({
   kills: kills.map((e) => ({ tick: e.tick, victim: e.user_name, weapon: e.weapon, headshot: !!e.headshot })),
 }));
 const died = evs('player_death').find((e) => inR(e) && String(e.user_steamid) === pov);
-console.log(JSON.stringify({ map, frames: Math.floor((N * 60) / RATE), kills: kills.map((e) => e.tick), death: died ? died.tick : null }));
+// at the end of a half CS2 puts the scoreboard over the picture
+const board = evs('announce_phase_end').find((e) => inR(e) && !kills.some((k) => k.tick >= e.tick));
+console.log(JSON.stringify({ map, frames: Math.floor((N * 60) / RATE), kills: kills.map((e) => e.tick), death: died ? died.tick : null, board: board ? board.tick : null }));

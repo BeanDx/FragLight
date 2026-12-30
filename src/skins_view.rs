@@ -100,6 +100,8 @@ pub struct SkUi {
 struct SkTarget {
     path: String,
     player: String,
+    /// of the player, where the demos don't all show the same one
+    name: String,
     ranges: Vec<(u32, u32)>,
     map: String,
     open: bool,
@@ -120,17 +122,25 @@ impl App {
     /// Skins are kept per demo and player, and the render repaints each demo with its own choice
     fn sk_targets(&self) -> Vec<SkTarget> {
         if self.tab == crate::tab::CSGO {
-            return self.cg_skins().map(|(path, player, ranges)| SkTarget { path, player, ranges, map: self.demo_map(), open: true }).into_iter().collect();
+            let mut v: Vec<SkTarget> = Vec::new();
+            for p in &self.cg.pick {
+                let r = (p.clip.start.max(0) as u32, p.clip.end.max(0) as u32);
+                match v.iter_mut().find(|t| t.path == p.demo && t.player == p.clip.steamid) {
+                    Some(t) => t.ranges.push(r),
+                    None => v.push(SkTarget { path: p.demo.clone(), player: p.clip.steamid.clone(), name: p.player.clone(), ranges: vec![r], map: p.map.clone(), open: self.cg_open(p) }),
+                }
+            }
+            return v;
         }
         let mut v: Vec<SkTarget> = Vec::new();
         if let Some((path, player, ranges)) = self.demo.skin_target() {
-            v.push(SkTarget { path, player, ranges, map: self.demo_map(), open: true });
+            v.push(SkTarget { path, player, name: String::new(), ranges, map: self.demo_map(), open: true });
         }
         for e in self.demo.others() {
             let r = (e.clip.start.max(0) as u32, e.clip.end.max(0) as u32);
             match v.iter_mut().find(|t| t.path == e.demo && t.player == e.clip.steamid) {
                 Some(t) => t.ranges.push(r),
-                None => v.push(SkTarget { path: e.demo.clone(), player: e.clip.steamid.clone(), ranges: vec![r], map: e.map.clone(), open: false }),
+                None => v.push(SkTarget { path: e.demo.clone(), player: e.clip.steamid.clone(), name: String::new(), ranges: vec![r], map: e.map.clone(), open: false }),
             }
         }
         v
@@ -563,8 +573,13 @@ impl App {
     pub(crate) fn skins_step(&self) -> Element<'_, Msg> {
         let sum = if self.sk.total == 0 { t!("as in demo").to_string() } else { t!("replaced: {n}", n = self.sk.total) };
         let intro = text(t!("Which weapons the player holds in the picked clips: only what ends up on screen is worth changing. The knife and gloves are always available. Skins change only in the recording, the demo stays as it was.")).size(12.5).color(col(DIM));
-        let mut body = column![intro].spacing(12);
         let targets = self.sk_targets();
+        let body = self.sk_items(self.sk_demos(column![intro].spacing(12), &targets), targets.is_empty());
+        self.card(t!("Skins"), sum, body, Length::Fill)
+    }
+
+    /// With several demos: whose skins the list shows, and buttons that give them all the same
+    fn sk_demos<'a>(&'a self, mut body: iced::widget::Column<'a, Msg>, targets: &[SkTarget]) -> iced::widget::Column<'a, Msg> {
         if targets.len() > 1 {
             let cur = self.sk_target().map(|t| t.key());
             let mut chips = row![].spacing(8);
@@ -572,6 +587,7 @@ impl App {
                 let k = t.key();
                 let n = if Some(&k) == cur.as_ref() { self.sk.choice.count() } else { skincat::choice(&t.path, &t.player).count() };
                 let mut label = if t.map.is_empty() { "demo".to_string() } else { crate::home::map_name(&t.map) };
+                if !t.name.is_empty() { label += &format!(" · {}", t.name); }
                 label += &format!(" · {}", clipforge_core::i18n::plural(t.ranges.len() as u64, "{n} moment", "{n} moments"));
                 if t.open { label += &format!(" · {}", t!("open demo")); }
                 if n > 0 { label += " ★"; }
@@ -590,15 +606,15 @@ impl App {
             }
             body = body.push(all);
         }
-        let body = self.sk_items(body, targets.is_empty());
-        self.card(t!("Skins"), sum, body, Length::Fill)
+        body
     }
 
     /// The same list on the CS:GO tab
     pub(crate) fn skins_csgo(&self) -> Element<'_, Msg> {
         let sum = if self.sk.total == 0 { t!("as in demo").to_string() } else { t!("replaced: {n}", n = self.sk.total) };
         let intro = text(t!("The skins are the same in both games, the knife and gloves too. If CS:GO doesn't have one, the closest skin takes its place.")).size(12.5).color(col(DIM));
-        self.card(t!("Skins"), sum, self.sk_items(column![intro].spacing(12), false), Length::Fill)
+        let body = self.sk_items(self.sk_demos(column![intro].spacing(12), &self.sk_targets()), false);
+        self.card(t!("Skins"), sum, body, Length::Fill)
     }
 
     /// Weapons, knife and gloves of the picked moments, one row each

@@ -33,7 +33,7 @@ pub const RATES: [u32; 2] = [60, 120];
 /// Seconds before the first and after the last kill
 const BEFORE: f64 = 6.0;
 const AFTER: f64 = 3.5;
-/// Ticks between the end of the clip and the player's death
+/// Ticks between the end of the clip and the player's death, or the scoreboard
 const DEATH: i64 = 4;
 /// Frames at 60 fps recorded around the transition with depth and separate layers
 pub const MARGIN: usize = 10;
@@ -104,6 +104,12 @@ fn pieces(moments: &[Vec<i64>], cut: bool) -> Option<Vec<Piece>> {
         all.push(Piece { moment, first, kills: kills[first..].to_vec(), from, to });
     }
     Some(all).filter(|v| !v.is_empty())
+}
+
+/// Where a part ends: before the player's death, and before the scoreboard that CS2 shows at the end of a half
+fn last_tick(p: &Piece, death: Option<i64>, board: Option<i64>) -> i64 {
+    let board = board.filter(|b| p.kills.iter().all(|k| k + DEATH < *b));
+    [death, board].into_iter().flatten().fold(p.to, |to, t| to.min(t - DEATH))
 }
 
 /// Length of a moment with these kills in the clip, seconds
@@ -276,13 +282,38 @@ pub(crate) fn stopped() -> Result<(), String> {
     if CANCEL.load(Ordering::SeqCst) { Err(t!("Stopped").into()) } else { Ok(()) }
 }
 
+/// The demo of a moment and the player it shows
 #[derive(Debug, Clone, Default)]
-pub struct Job {
+pub struct Source {
     pub demo: String,
     pub steamid: String,
     pub map: String,
-    /// kill ticks of every moment of the clip, in their order
-    pub moments: Vec<Vec<i64>>,
+    /// skins of the player that differ from the demo
+    pub skins: Choice,
+}
+
+impl Source {
+    /// Name for files of this demo and player: ticks of two demos may be the same
+    fn tag(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        (self.demo.to_lowercase(), &self.steamid).hash(&mut h);
+        format!("{:08x}", h.finish() as u32)
+    }
+}
+
+/// A moment of the clip
+#[derive(Debug, Clone, Default)]
+pub struct Pick {
+    pub source: Source,
+    /// its kill ticks
+    pub kills: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Job {
+    /// the moments of the clip in their order, from one demo or from several
+    pub moments: Vec<Pick>,
     /// the dead time between kills that are far apart is left out
     pub cut_gaps: bool,
     pub mode: Mode,
@@ -304,8 +335,6 @@ pub struct Job {
     pub hq: bool,
     /// exposure in 60ths of a second
     pub blur: f32,
-    /// skins of the player that differ from the demo
-    pub skins: Choice,
     /// the weapon is on the right side even if the player holds it in the left hand
     pub right_hand: bool,
     pub cs2: String,
@@ -408,6 +437,8 @@ fn share(steps: &[(Work, f64)], w: Work) -> (f32, f32) {
 struct Part {
     /// number of the picked moment
     moment: usize,
+    /// of its demo and player
+    tag: String,
     from: i64,
     to: i64,
     /// its last tick without a death
@@ -425,11 +456,11 @@ fn size_of(dir: &std::path::Path) -> u64 {
     }).sum()
 }
 
-/// What an unfinished render left of the parts that start at these ticks: everything else goes
-fn tidy(dir: &std::path::Path, starts: &[i64]) {
+/// What an unfinished render left of the parts with these names: everything else goes
+fn tidy(dir: &std::path::Path, parts: &[String]) {
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
         let (path, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
-        if starts.iter().any(|s| name == s.to_string() || name == format!("{s}.mov")) { continue; }
+        if parts.iter().any(|p| name == *p || name == format!("{p}.mov")) { continue; }
         let _ = if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
     }
 }
@@ -444,6 +475,18 @@ fn same_or_clean(moment: &std::path::Path, piece: &std::path::Path, key: &str) -
     fs::write(&file, key).map_err(|e| format!("{}: {e}", file.display()))
 }
 
+/// Order of the recording: every change of the demo starts CS2 again, every change of the map CS:GO. Parts with CS2 come
+/// first: from them CS:GO learns where the weapon is, also for a part without CS2
+fn order(shots: &[Shot]) -> Vec<usize> {
+    let first = |is: &dyn Fn(&Shot) -> bool| shots.iter().position(is);
+    let mut order: Vec<usize> = (0..shots.len()).collect();
+    order.sort_by_key(|i| {
+        let s = &shots[*i];
+        (s.mode == Mode::Csgo, first(&|o| o.map == s.map), first(&|o| o.demo == s.demo))
+    });
+    order
+}
+
 /// Lies in the folder of a moment when CS2 has recorded all of it
 const CS2_DONE: &str = "cs2.done";
 
@@ -454,7 +497,13 @@ fn run(j: Job, on: &(dyn Fn(Ev) + Sync)) -> Result<String, String> {
     }
     install::update(&j.csgo);
     screen::begin();
-    let all = pieces(&j.moments, j.cut_gaps).ok_or(t!("there are no kills in this moment"))?;
+    if let Some(m) = j.moments.iter().find(|m| !std::path::Path::new(&m.source.demo).exists()) {
+        return Err(t!("{file}: file not found", file = m.source.demo));
+    }
+    let kills: Vec<Vec<i64>> = j.moments.iter().map(|m| m.kills.clone()).collect();
+    let all = pieces(&kills, j.cut_gaps).ok_or(t!("there are no kills in this moment"))?;
+    let source = |moment: usize| &j.moments[moment].source;
+    let name = |p: &Piece| format!("{}_{}", source(p.moment).tag(), p.from);
     let tick = crate::demo::TICKRATE;
 
     let ffmpeg = crate::ffmpeg::find(&j.hlae).ok_or(t!("no ffmpeg: set up HLAE in Settings"))?;
@@ -473,8 +522,7 @@ fn run(j: Job, on: &(dyn Fn(Ev) + Sync)) -> Result<String, String> {
     // a test goes on with the recording of CS2 that is there
     let resume = cfg!(test) && std::env::var_os("CSGO_RESUME").is_some();
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let starts: Vec<i64> = all.iter().map(|p| p.from).collect();
-    tidy(&dir, &starts);
+    tidy(&dir, &all.iter().map(name).collect::<Vec<_>>());
     let (width, height) = j.size;
     let fps = if RATES.contains(&j.fps) { j.fps } else { FPS };
     let times = (fps / FPS) as usize;
@@ -488,30 +536,31 @@ fn run(j: Job, on: &(dyn Fn(Ev) + Sync)) -> Result<String, String> {
     on(Ev::Progress("export", 0, 0));
     // reading the demo takes seconds and a lot of memory: a few at a time
     let ready = AtomicU64::new(0);
-    let export = |p: &Piece| -> Result<Option<i64>, String> {
+    let export = |p: &Piece| -> Result<[Option<i64>; 2], String> {
         stopped()?;
-        let dir = dir.join(p.from.to_string());
+        let (dir, from) = (dir.join(name(p)), source(p.moment));
         let data = dir.join("data").display().to_string();
         let scan = {
-            let (demo, id, range) = (j.demo.clone(), j.steamid.clone(), (p.from as u32, p.to as u32));
+            let (demo, id, range) = (from.demo.clone(), from.steamid.clone(), (p.from as u32, p.to as u32));
             std::thread::spawn(move || crate::skins::scan_items(demo, id, vec![range]))
         };
-        let said = crate::node::run("csgo.cjs", &[&j.demo, &j.steamid, &p.from.to_string(), &p.to.to_string(), &data])?;
+        let said = crate::node::run("csgo.cjs", &[&from.demo, &from.steamid, &p.from.to_string(), &p.to.to_string(), &data])?;
         let scan = scan.join().map_err(|_| t!("could not read the skins of the demo"))??;
-        looks::write(&dir.join("data"), &scan, &j.skins)?;
+        looks::write(&dir.join("data"), &scan, &from.skins)?;
         on(Ev::Progress("export", ready.fetch_add(1, Ordering::SeqCst) + 1, all.len() as u64));
-        Ok(serde_json::from_str::<serde_json::Value>(said.trim()).ok().and_then(|v| v["death"].as_i64()))
+        let said: serde_json::Value = serde_json::from_str(said.trim()).unwrap_or_default();
+        Ok(["death", "board"].map(|k| said[k].as_i64()))
     };
     let readers = rayon::ThreadPoolBuilder::new().num_threads(3).build().map_err(|e| e.to_string())?;
-    let deaths: Vec<Option<i64>> = readers.install(|| all.par_iter().map(export).collect::<Result<_, String>>())?;
+    let ends: Vec<[Option<i64>; 2]> = readers.install(|| all.par_iter().map(export).collect::<Result<_, String>>())?;
     stopped()?;
     let rounds = j.moments.len();
     let (mut parts, mut used, mut dead) = (Vec::new(), Vec::new(), None);
-    for (p, death) in all.into_iter().zip(deaths) {
+    for (p, [death, board]) in all.into_iter().zip(ends) {
         // nothing to see after the player's death, only a grenade may still kill
         if dead == Some(p.moment) { continue; }
         // a dead player has no view of their own, so the clip ends right before the death
-        let to = death.map_or(p.to, |d| p.to.min(d - DEATH));
+        let to = last_tick(&p, death, board);
         if death.is_some() { dead = Some(p.moment); }
         let frames = ((to - p.from).max(0) as f64 / tick * FPS as f64) as usize;
         let kills: Vec<f64> = p.plan().kills.into_iter().filter(|k| *k < frames as f64).collect();
@@ -519,7 +568,7 @@ fn run(j: Job, on: &(dyn Fn(Ev) + Sync)) -> Result<String, String> {
         if rounds > 1 && kills.is_empty() {
             return Err(t!("moment {n} is too short: the player dies before the kill", n = p.moment + 1));
         }
-        parts.push(Part { moment: p.moment, from: p.from, to, end: p.to, dir: dir.join(p.from.to_string()), plan: Moment { kills, frames } });
+        parts.push(Part { moment: p.moment, tag: source(p.moment).tag(), from: p.from, to, end: p.to, dir: dir.join(name(&p)), plan: Moment { kills, frames } });
         used.push(p);
     }
     let several = parts.len() > 1;
@@ -538,29 +587,39 @@ fn run(j: Job, on: &(dyn Fn(Ev) + Sync)) -> Result<String, String> {
     if several {
         log::info!("csgo: {} moments, the games change at {:?}", moments.len(), timing::chain(&moments, &cuts));
     }
-    let mut turn = false;
-    for p in parts.iter().filter(|_| j.right_hand) {
-        turn |= right_hand(&p.dir.join("data/clip.txt"))?;
-    }
-    let mut demo = j.demo.clone();
-    if !resume && mode != Mode::Csgo && (turn || !j.skins.is_empty()) {
-        let painted = dir.join("skins.dem").display().to_string();
-        let ranges = parts.iter().map(|p| (p.from as u32, p.end as u32)).collect();
-        let r = crate::skins::Rewrite { steamid: j.steamid.clone(), ranges, plan: (!j.skins.is_empty()).then(|| j.skins.plan()), right_hand: turn, ..Default::default() };
-        crate::skins::rewrite_demo(demo, painted.clone(), r)?;
-        demo = painted;
-        stopped()?;
+    // what CS2 plays for every part: the demo, or a copy with other skins or the weapon in the other hand
+    let mut demos: Vec<String> = Vec::new();
+    for (i, p) in parts.iter().enumerate() {
+        if let Some(k) = parts[..i].iter().position(|o| o.tag == p.tag) {
+            demos.push(demos[k].clone());
+            continue;
+        }
+        let (from, mine) = (source(p.moment), || parts[i..].iter().filter(|o| o.tag == p.tag));
+        let mut turn = false;
+        for p in mine().filter(|_| j.right_hand) {
+            turn |= right_hand(&p.dir.join("data/clip.txt"))?;
+        }
+        let mut demo = from.demo.clone();
+        if !resume && mode != Mode::Csgo && (turn || !from.skins.is_empty()) {
+            let painted = dir.join(format!("{}.dem", p.tag)).display().to_string();
+            let ranges = mine().map(|p| (p.from as u32, p.end as u32)).collect();
+            let r = crate::skins::Rewrite { steamid: from.steamid.clone(), ranges, plan: (!from.skins.is_empty()).then(|| from.skins.plan()), right_hand: turn, ..Default::default() };
+            crate::skins::rewrite_demo(demo, painted.clone(), r)?;
+            demo = painted;
+            stopped()?;
+        }
+        demos.push(demo);
     }
     let game = install::find(&j.csgo).ok_or(t!("CS:GO not found"))?;
     // which game a moment begins in depends on the switches before it
     let mut before = 0;
-    let shots: Vec<Shot> = parts.iter().zip(&cuts).map(|(p, c)| {
+    let shots: Vec<Shot> = parts.iter().zip(&cuts).zip(demos).map(|((p, c), demo)| {
         let own = own_mode(mode, before);
         before += c.switches.len();
         Shot {
-            demo: demo.clone(),
-            steamid: j.steamid.clone(),
-            map: j.map.clone(),
+            demo,
+            steamid: source(p.moment).steamid.clone(),
+            map: source(p.moment).map.clone(),
             from: p.from,
             to: p.to,
             fps,
@@ -599,14 +658,12 @@ fn run(j: Job, on: &(dyn Fn(Ev) + Sync)) -> Result<String, String> {
     let out_dir = PathBuf::from(&j.out);
     fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
     let out = out_dir.join(format!("csgo_{}.mp4", crate::job::stamp()));
-    // CS2 first: from it CS:GO learns where the weapon is, also for a part without CS2
-    let mut order: Vec<usize> = (0..shots.len()).collect();
-    order.sort_by_key(|i| shots[*i].mode == Mode::Csgo);
+    let mut order = order(&shots);
     let with_cs2 = order[0];
-    let piece = |i: usize| dir.join(format!("{}.mov", shots[i].from));
+    let piece = |i: usize| dir.join(format!("{}_{}.mov", parts[i].tag, parts[i].from));
     for (i, s) in shots.iter().enumerate() {
         let cut = cuts[i].clone().finer(times);
-        same_or_clean(&s.dir, &piece(i), &format!("{} {s:?} {cut:?} {:?} {} {}", env!("CARGO_PKG_VERSION"), j.skins, j.right_hand, j.music.is_some()))?;
+        same_or_clean(&s.dir, &piece(i), &format!("{} {s:?} {cut:?} {:?} {} {}", env!("CARGO_PKG_VERSION"), source(parts[i].moment).skins, j.right_hand, j.music.is_some()))?;
     }
     order.retain(|i| !(several && piece(*i).exists()));
     log::info!("csgo: {} of {} parts to record", order.len(), shots.len());
@@ -669,7 +726,9 @@ fn run(j: Job, on: &(dyn Fn(Ev) + Sync)) -> Result<String, String> {
                 step(Work::Cs2(i), i);
                 cs2side::record(&mut open, s, &|d, t| on(Ev::Progress("cs2", d, t))).and_then(|_| fs::write(&recorded, "").map_err(|e| e.to_string()))
             } else {
-                for f in ["viewmodel.txt", "crosshair.json"] {
+                // the weapon stands where this PC's player has it, the crosshair is of the demo's player
+                let same = shots[with_cs2].steamid == s.steamid;
+                for f in ["viewmodel.txt", "crosshair.json"].into_iter().take(1 + same as usize) {
                     let (from, to) = (shots[with_cs2].dir.join("data").join(f), s.dir.join("data").join(f));
                     if from.exists() && !to.exists() { let _ = fs::copy(from, to); }
                 }
@@ -908,6 +967,32 @@ pub fn save_cfg(c: &Cfg) {
     }
 }
 
+/// A moment that was picked on the CS:GO tab. It stays when another demo is opened, and when the app starts again
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Picked {
+    pub demo: String,
+    pub map: String,
+    /// name of the player
+    pub player: String,
+    pub clip: crate::demo::Clip,
+}
+
+fn picked_file() -> PathBuf {
+    crate::util::data_dir().join("csgo_clip.json")
+}
+
+/// The moments that were picked last, without those whose demo is gone
+pub fn load_picked() -> Vec<Picked> {
+    let list: Vec<Picked> = fs::read(picked_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    list.into_iter().filter(|p| std::path::Path::new(&p.demo).exists()).collect()
+}
+
+pub fn save_picked(list: &[Picked]) {
+    if let Err(e) = serde_json::to_vec(list).map_err(|e| e.to_string()).and_then(|b| fs::write(picked_file(), b).map_err(|e| e.to_string())) {
+        log::warn!("csgo_clip.json: {e}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -916,12 +1001,12 @@ mod tests {
     fn an_unfinished_clip_keeps_what_fits() {
         let dir = std::env::temp_dir().join("fl_csgo_resume_test");
         let _ = fs::remove_dir_all(&dir);
-        let moment = dir.join("500");
-        let piece = dir.join("500.mov");
+        let moment = dir.join("a_500");
+        let piece = dir.join("a_500.mov");
         let fill = || {
             fs::create_dir_all(moment.join("cs2/hud")).unwrap();
-            for f in [moment.join("cs2/hud/0.png"), moment.join(CS2_DONE), piece.clone(), dir.join("900.mov"), dir.join("skins.dem")] { fs::write(f, "1234").unwrap(); }
-            fs::create_dir_all(dir.join("900")).unwrap();
+            for f in [moment.join("cs2/hud/0.png"), moment.join(CS2_DONE), piece.clone(), dir.join("b_500.mov"), dir.join("a.dem")] { fs::write(f, "1234").unwrap(); }
+            fs::create_dir_all(dir.join("b_500")).unwrap();
         };
         fill();
         same_or_clean(&moment, &piece, "a").unwrap();
@@ -929,9 +1014,9 @@ mod tests {
         fill();
         assert_eq!(size_of(&dir), 5 * 4 + 1);
         same_or_clean(&moment, &piece, "a").unwrap();
-        tidy(&dir, &[500, 700]);
+        tidy(&dir, &["a_500".into(), "a_700".into()]);
         assert!(piece.exists() && moment.join("cs2/hud/0.png").exists() && moment.join(CS2_DONE).exists());
-        assert!(!dir.join("900").exists() && !dir.join("900.mov").exists() && !dir.join("skins.dem").exists());
+        assert!(!dir.join("b_500").exists() && !dir.join("b_500.mov").exists() && !dir.join("a.dem").exists(), "the same tick of another demo");
         same_or_clean(&moment, &piece, "b").unwrap();
         assert!(!piece.exists() && !moment.join("cs2").exists());
         let _ = fs::remove_dir_all(&dir);
@@ -977,6 +1062,16 @@ mod tests {
         let whole = Cfg { cut_gaps: false, ..c };
         let got: Vec<timing::At> = chain(&m, &Turns::Kills(on.to_vec()), &whole).into_iter().map(|k| k.0).collect();
         assert_eq!(got, on);
+    }
+
+    #[test]
+    fn a_part_ends_before_the_scoreboard() {
+        let p = Piece { moment: 0, first: 0, kills: vec![69019], from: 68699, to: 69243 };
+        assert_eq!(last_tick(&p, None, None), 69243);
+        assert_eq!(last_tick(&p, None, Some(69212)), 69208);
+        assert_eq!(last_tick(&p, Some(69100), Some(69212)), 69096);
+        // it was there before the kill: the kill matters more
+        assert_eq!(last_tick(&p, None, Some(69010)), 69243);
     }
 
     #[test]
@@ -1102,10 +1197,26 @@ mod tests {
         println!("joined in {:.1} s", t.elapsed().as_secs_f32());
     }
 
+    fn shot(mode: Mode, windows: &[(usize, usize)]) -> Shot {
+        let p = PathBuf::new;
+        Shot { demo: String::new(), steamid: String::new(), map: String::new(), from: 0, to: 0, fps: FPS, frames: 100, kills: vec![], mode, play: Play::One, windows: windows.to_vec(), width: 960, height: 720, hq: false, blur: 0.0, dir: p(), cs2: p(), csgo: p(), hlae: p(), ffmpeg: p() }
+    }
+
+    /// Moments of several demos: the games start as few times as possible, and the files don't get mixed up
+    #[test]
+    fn demos_are_recorded_one_after_another() {
+        let of = |demo: &str, map: &str, mode| Shot { demo: demo.into(), map: map.into(), ..shot(mode, &[]) };
+        let (to, only) = (Mode::ToCsgo, Mode::Csgo);
+        let shots = [of("a", "dust2", to), of("b", "mirage", to), of("c", "dust2", to), of("a", "dust2", to), of("b", "mirage", only), of("b", "mirage", to)];
+        assert_eq!(order(&shots), [0, 3, 2, 1, 5, 4]);
+        assert_eq!(order(&[of("b", "x", only), of("a", "x", to)]), [1, 0]);
+        let tag = |demo: &str, id: &str| Source { demo: demo.into(), steamid: id.into(), ..Default::default() }.tag();
+        assert_eq!(tag("C:/A.dem", "1"), tag("C:/a.dem", "1"));
+        assert!(tag("C:/a.dem", "1") != tag("C:/b.dem", "1") && tag("C:/a.dem", "1") != tag("C:/a.dem", "2"));
+    }
+
     #[test]
     fn games_take_turns_over_the_moments() {
-        let p = PathBuf::new;
-        let shot = |mode, windows: &[(usize, usize)]| Shot { demo: String::new(), steamid: String::new(), map: String::new(), from: 0, to: 0, fps: FPS, frames: 100, kills: vec![], mode, play: Play::One, windows: windows.to_vec(), width: 960, height: 720, hq: false, blur: 0.0, dir: p(), cs2: p(), csgo: p(), hlae: p(), ffmpeg: p() };
         assert_eq!((own_mode(Mode::ToCsgo, 1), own_mode(Mode::ToCsgo, 2), own_mode(Mode::ToCs2, 1), own_mode(Mode::Csgo, 1)), (Mode::ToCs2, Mode::ToCsgo, Mode::ToCsgo, Mode::Csgo));
         // a moment without a switch needs one game
         let s = shot(Mode::ToCsgo, &[]);
@@ -1116,6 +1227,7 @@ mod tests {
 
     /// The whole render in both games, the same call as the button on the CS:GO tab. Takes minutes:
     /// CSGO_DEMO=<dem> CSGO_PLAYER=<steamid> CSGO_KILLS=<tick,tick/tick of the next moment> CSGO_MAP=<map> CSGO_OUT=<folder>
+    /// (the first two and the map may be lists with | between them, one for every moment)
     /// (CSGO_WHOLE=1: with the dead time, CSGO_HQ=1, CSGO_FPS=120, CSGO_BLUR=2.5, CSGO_MODE=toCs2|csgo, CSGO_SIZE=1920x1080, CSGO_SKINS=<json of skincat::Choice>, CSGO_HAND=demo, and what
     /// `wished` and `track` take; CSGO_SAVED=1: all but the moment as it is chosen in the app,
     /// CSGO_RESUME=1: with the CS2 frames that KEEP=1 or a failed run left) cargo test -p clipforge-core whole_clip -- --ignored --nocapture
@@ -1132,11 +1244,13 @@ mod tests {
         let v = var;
         let paths = crate::settings::load().paths;
         let w = wished();
+        let nth = |k: &str, i: usize| v(k).split('|').take(i + 1).last().unwrap_or_default().to_string();
+        let pick = |(i, m): (usize, &str)| Pick {
+            source: Source { demo: nth("CSGO_DEMO", i), steamid: nth("CSGO_PLAYER", i), map: nth("CSGO_MAP", i), skins: serde_json::from_str(&v("CSGO_SKINS")).unwrap_or_default() },
+            kills: m.split(',').filter_map(|t| t.parse().ok()).collect(),
+        };
         let job = Job {
-            demo: v("CSGO_DEMO"),
-            steamid: v("CSGO_PLAYER"),
-            map: v("CSGO_MAP"),
-            moments: v("CSGO_KILLS").split('/').map(|m| m.split(',').filter_map(|t| t.parse().ok()).collect()).collect(),
+            moments: v("CSGO_KILLS").split('/').enumerate().map(pick).collect(),
             cut_gaps: v("CSGO_WHOLE") != "1",
             turns: w.turns,
             mode: word("CSGO_MODE").unwrap_or_default(),
@@ -1149,7 +1263,6 @@ mod tests {
             fps: v("CSGO_FPS").parse().unwrap_or(FPS),
             hq: v("CSGO_HQ") == "1",
             blur: v("CSGO_BLUR").parse().unwrap_or(2.5),
-            skins: serde_json::from_str(&v("CSGO_SKINS")).unwrap_or_default(),
             right_hand: v("CSGO_HAND") != "demo",
             cs2: paths.cs2,
             csgo: String::new(),
@@ -1158,9 +1271,12 @@ mod tests {
         };
         let job = if v("CSGO_SAVED") == "1" {
             let c = load_cfg();
+            let mut moments = job.moments;
+            for s in moments.iter_mut().map(|m| &mut m.source) { s.skins = crate::skincat::choice(&s.demo, &s.steamid); }
             Job {
+                moments,
                 mode: c.mode, play: c.play, freeze: c.freeze, styles: c.styles, music: c.music, music_vol: c.music_vol, size: c.size, fps: c.fps, hq: c.hq, cut_gaps: c.cut_gaps,
-                blur: c.blur, right_hand: c.right_hand, csgo: c.csgo, skins: crate::skincat::choice(&job.demo, &job.steamid), out: paths.out,
+                blur: c.blur, right_hand: c.right_hand, csgo: c.csgo, out: paths.out,
                 ..job
             }
         } else { job };

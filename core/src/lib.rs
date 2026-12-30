@@ -8,6 +8,7 @@ pub mod badges;
 pub mod bodycam;
 pub mod card;
 pub mod cinecam;
+pub mod client_dll;
 pub mod clip;
 pub mod csgo;
 pub mod demo;

@@ -14,7 +14,7 @@
 // come in one go because the game shows some effects (the red of a hit) only the first time it plays a moment.
 // For Play::Split the game draws no HUD the first time, it is recorded along with the sound.
 // HLAE can't change the streams or the frame rate inside a recording, so there are several, back to back.
-// The game starts once and stays open for all moments of a clip.
+// The game starts once for every demo and stays open for all of its moments.
 use std::collections::HashMap;
 use std::fs;
 use std::net::TcpListener;
@@ -173,8 +173,13 @@ impl Session {
     }
 }
 
-/// Records a moment. `game`: the one from the moment before, or none yet; after an error it is closed
+/// Records a moment. `game`: the one from the moment before, or none yet; after an error it is closed, and before a
+/// moment of another demo
 pub fn record(game: &mut Option<Session>, s: &Shot, on: Step) -> Result<(), String> {
+    if let Some(other) = game.take_if(|o| !o.g.plays(&s.demo)) && let Err(e) = other.close() {
+        stopped()?;
+        log::warn!("cs2: {e}");
+    }
     let info = Info::read(s)?;
     let (out, raw) = (s.dir.join("cs2"), s.dir.join("cs2_raw"));
     for d in [&out, &raw] {

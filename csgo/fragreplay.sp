@@ -460,6 +460,8 @@ void ApplyCvars()
 	char kv[][] = { "sv_cheats 1", "bot_quota_mode normal", "bot_join_after_player 0", "bot_stop 1", "bot_zombie 1", "bot_dont_shoot 1", "bot_chatter off", "sv_duplicate_playernames_ok 1",
 		"mp_autoteambalance 0", "mp_limitteams 0", "mp_autokick 0", "mp_warmuptime 0", "mp_do_warmup_period 0", "mp_freezetime 0", "mp_buytime 0", "mp_buy_anywhere 0",
 		"mp_ignore_round_win_conditions 1", "mp_round_restart_delay 60", "mp_roundtime 60", "mp_roundtime_defuse 60", "mp_halftime 0", "mp_timelimit 0",
+		// the score of an overtime is more than a whole match here: the game would end it and load another map
+		"mp_maxrounds 1000", "mp_match_can_clinch 0", "mp_winlimit 0",
 		"mp_playercashawards 0", "mp_teamcashawards 0", "mp_solid_teammates 0", "mp_friendlyfire 1", "mp_forcecamera 0", "mp_respawn_immunitytime 0", "mp_weapons_allow_map_placed 0",
 		"mp_death_drop_gun 1", "mp_death_drop_grenade 0", "mp_death_drop_defuser 0", "mp_free_armor 2", "mp_warmup_pausetimer 0", "sv_infinite_ammo 0", "sv_ignoregrenaderadio 1",
 		"sv_gameinstructor_disable 1", "sv_occlude_players 0", "spec_replay_enable 0", "spec_freeze_time 0", "sv_alltalk 1", "sv_talk_enemy_dead 1",

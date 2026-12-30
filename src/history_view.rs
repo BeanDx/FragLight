@@ -69,7 +69,7 @@ pub struct HistUi {
     counting: bool,
     pub hist_open: bool,
     pub sess_open: bool,
-    rows: Vec<Row>,
+    pub(crate) rows: Vec<Row>,
 }
 
 // Valve download progress comes from a background thread
@@ -98,7 +98,7 @@ impl HistUi {
     pub fn load() -> HistUi {
         HistUi { valve: load_valve(), stats: shots::load(), ..Default::default() }
     }
-    fn vm(&self) -> &[ValveMatch] {
+    pub(crate) fn vm(&self) -> &[ValveMatch] {
         self.valve.as_ref().map_or(&[], |v| &v.1)
     }
 }
@@ -115,7 +115,7 @@ impl App {
         FOUND.get_or_init(clipforge_core::steam::find_cs2).clone()
     }
 
-    fn my_steamid(&self) -> String {
+    pub(crate) fn my_steamid(&self) -> String {
         self.pt.as_ref().map(|p| p.steamid.clone()).filter(|s| !s.is_empty()).or_else(|| clipforge_core::steam::steam_ids().into_iter().next()).unwrap_or_default()
     }
 

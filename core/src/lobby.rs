@@ -3,7 +3,8 @@
 // the entity list). Experimental and off by default: VAC could treat reading game memory as a cheat.
 // Access is minimal: PROCESS_VM_READ only, the handle lives for one poll, nothing is ever written.
 // Nothing is read while the FACEIT anti-cheat is running.
-// Offsets come from the public a2x/cs2-dumper dump and are cached on disk.
+// Offsets are found in client.dll on the disk (client_dll.rs), so they fit right after an update of CS2. The public
+// a2x/cs2-dumper dump, cached on disk, is the fallback.
 use serde::Serialize;
 use serde_json::Value;
 use std::ffi::c_void;
@@ -103,17 +104,47 @@ fn parse(offsets: &str, client: &str, info: &str) -> Option<Offsets> {
     let c: Value = serde_json::from_str(client).ok()?;
     let cls = &c["client.dll"]["classes"];
     let f = &cls["CCSPlayerController"]["fields"];
-    let g = |n: &str| f[n].as_u64();
+    let list = o["client.dll"]["dwEntityList"].as_u64()?;
+    let base = |n: &str| match n {
+        "m_steamID" | "m_iszPlayerName" => cls["CBasePlayerController"]["fields"][n].as_u64(),
+        "m_iTeamNum" => cls["C_BaseEntity"]["fields"][n].as_u64(),
+        _ => f[n].as_u64(),
+    };
+    layout(base, list, game)
+}
+
+const FIELDS: [&str; 10] = [
+    "m_steamID", "m_iszPlayerName", "m_iTeamNum", "m_iPing", "m_iCompetitiveRanking", "m_iCompetitiveWins", "m_iCompetitiveRankType",
+    "m_iCompetitiveRankingPredicted_Win", "m_iCompetitiveRankingPredicted_Loss", "m_iCompetitiveRankingPredicted_Tie",
+];
+
+/// Offsets from the installed game's own client.dll. Searched once per file; None: this build looks different
+fn own(cs2: &str, game: Option<u32>) -> Option<Offsets> {
+    type Seen = (PathBuf, u64, std::time::SystemTime);
+    static OWN: Mutex<Option<(Seen, Option<Offsets>)>> = Mutex::new(None);
+    let dll = crate::s2v::csgo_dir(cs2)?.join("bin").join("win64").join("client.dll");
+    let meta = fs::metadata(&dll).ok()?;
+    let seen = (dll, meta.len(), meta.modified().ok()?);
+    let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((s, o)) = &*own && *s == seen { return *o; }
+    let file = fs::read(&seen.0).ok()?;
+    let o = crate::client_dll::Dll::new(&file).and_then(|d| {
+        let f = d.fields(&FIELDS);
+        layout(|n| f.get(n).copied(), d.entity_list()?, game.unwrap_or(0))
+    });
+    if o.is_none() { log::warn!("lobby: offsets not found in client.dll"); }
+    *own = Some((seen, o));
+    o
+}
+
+/// Puts the fields together, `g` gives the offset of a field by its name
+fn layout(g: impl Fn(&str) -> Option<u64>, entity_list: u64, game: u32) -> Option<Offsets> {
     let extra = (|| Some(Extra {
         ping: g("m_iPing")?, rank: g("m_iCompetitiveRanking")?, wins: g("m_iCompetitiveWins")?,
         rank_type: g("m_iCompetitiveRankType")?, win: g("m_iCompetitiveRankingPredicted_Win")?,
         loss: g("m_iCompetitiveRankingPredicted_Loss")?, tie: g("m_iCompetitiveRankingPredicted_Tie")?,
     }))();
-    let (steam_id, name, team) = (
-        cls["CBasePlayerController"]["fields"]["m_steamID"].as_u64()?,
-        cls["CBasePlayerController"]["fields"]["m_iszPlayerName"].as_u64()?,
-        cls["C_BaseEntity"]["fields"]["m_iTeamNum"].as_u64()?,
-    );
+    let (steam_id, name, team) = (g("m_steamID")?, g("m_iszPlayerName")?, g("m_iTeamNum")?);
     let base = [(steam_id, 8), (name, 128), (team, 1)];
     let (bs, bl) = span(&base);
     if bl > BLOCK_MAX { return None; }
@@ -123,7 +154,7 @@ fn parse(offsets: &str, client: &str, info: &str) -> Option<Offsets> {
     }
     let (es, el) = span(&all);
     let (extra, block, block_len) = if el <= BLOCK_MAX { (extra, es, el) } else { (None, bs, bl) };
-    Some(Offsets { entity_list: o["client.dll"]["dwEntityList"].as_u64()?, steam_id, name, team, extra, block, block_len: block_len as usize, game })
+    Some(Offsets { entity_list, steam_id, name, team, extra, block, block_len: block_len as usize, game })
 }
 
 fn fetch(file: &str) -> Result<String, String> {
@@ -265,17 +296,14 @@ fn scan(p: &Proc, client: u64, o: Offsets) -> Vec<LobbyPlayer> {
     vec![]
 }
 
-// game: version of the installed CS2
-fn read_once(force: bool, game: Option<u32>) -> Result<Vec<LobbyPlayer>, String> {
+/// The running CS2, unless its memory must not be read
+fn running() -> Result<u32, String> {
     let (pid, faceit) = find_cs2();
     if faceit { return Err(t!("FACEIT anti-cheat is running: game memory is not read on FACEIT").into()); }
-    let pid = pid.ok_or(t!("CS2 is not running"))?;
-    let mut o = offsets(force)?;
-    // offsets of an older version point at random places, so the game's memory isn't touched with them at all
-    if game.is_some_and(|g| o.game < g) {
-        o = offsets(true)?;
-        if game.is_some_and(|g| o.game < g) { return Err(crate::i18n::tr(OUTDATED).into()); }
-    }
+    Ok(pid.ok_or(t!("CS2 is not running"))?)
+}
+
+fn read(pid: u32, o: Offsets) -> Result<Vec<LobbyPlayer>, String> {
     let client = client_base(pid).ok_or(t!("CS2 is still loading"))?;
     let h = unsafe { OpenProcess(PROCESS_VM_READ, 0, pid) };
     if h.is_null() { return Err(t!("Windows denied access to the CS2 process").into()); }
@@ -283,10 +311,28 @@ fn read_once(force: bool, game: Option<u32>) -> Result<Vec<LobbyPlayer>, String>
     Ok(scan(&p, client, o))
 }
 
+// game: version of the installed CS2
+fn read_once(force: bool, game: Option<u32>) -> Result<Vec<LobbyPlayer>, String> {
+    let pid = running()?;
+    let mut o = offsets(force)?;
+    // offsets of an older version point at random places, so the game's memory isn't touched with them at all
+    if game.is_some_and(|g| o.game < g) {
+        o = offsets(true)?;
+        if game.is_some_and(|g| o.game < g) { return Err(crate::i18n::tr(OUTDATED).into()); }
+    }
+    read(pid, o)
+}
+
 // Players on the server you're on. Empty means not in a match (menu, map loading).
 // in_match comes from GSI: if we're surely on a server and found nobody, the dump doesn't fit this game version.
 pub fn players(in_match: bool, cs2: &str) -> Result<Vec<LobbyPlayer>, String> {
     let game = crate::gamever::read(cs2).and_then(|b| version_number(&b.patch));
+    let pid = running()?;
+    if let Some(o) = own(cs2, game) {
+        let got = read(pid, o)?;
+        if !got.is_empty() || !in_match { return Ok(got); }
+    }
+    // the game looks different inside now: the public dump, if it is for this version
     let got = read_once(false, game)?;
     if !got.is_empty() || !in_match { return Ok(got); }
         let again = read_once(true, game)?; // fresh dump from GitHub
@@ -538,6 +584,17 @@ pub fn profile(steamid: &str, map: &str, key: &str) -> Result<LobbyProfile, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the file of the installed game is read. CLIPFORGE_CS2=<cs2.exe>
+    #[test]
+    #[ignore]
+    fn offsets_of_the_installed_game() {
+        let cs2 = std::env::var("CLIPFORGE_CS2").unwrap();
+        let t = std::time::Instant::now();
+        let o = own(&cs2, None).unwrap();
+        println!("list {}, steamid {}, name {}, team {}, block {}+{}, extra {}, {:?}", o.entity_list, o.steam_id, o.name, o.team, o.block, o.block_len, o.extra.is_some(), t.elapsed());
+        assert!(o.extra.is_some());
+    }
 
     #[test]
     fn dump_version_is_compared_with_the_game() {

@@ -4,6 +4,7 @@
 // Play::Split keeps the two apart, in clean/ and hudlayer/, for every frame.
 // This order matters: a host who has already played keeps a part of his own eye height and recoil as a spectator. So a
 // clip of several moments, which are all recorded in one game, first gets all of its pictures and then every HUD.
+// Moments on another map get a game of their own, whatever demo they come from.
 // Frames are made while the game still records. The two are joined behind it, while the next moment is on.
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -38,7 +39,7 @@ fn recorded(picture: bool, layers: bool) -> &'static [&'static str] {
     }
 }
 
-/// Data folder of the plugin, from the game folder. Every moment has its own in it, named by its first tick
+/// Data folder of the plugin, from the game folder. Every moment has its own in it, see Plan::name
 const DATA: &str = "addons/sourcemod/data/fragreplay/clip";
 const TICK: f64 = 64.0;
 /// Raw frames in a 60th of a second where motion blur is wanted: in calm moments, and where the camera turns so fast that
@@ -104,6 +105,8 @@ fn value_at(series: &[(i64, i64)], t: i64) -> Option<i64> {
 /// Everything the passes share
 struct Plan<'a> {
     s: &'a Shot,
+    /// its folder in DATA
+    name: String,
     clip: Clip,
     /// ticks that are replayed
     ticks: i64,
@@ -133,7 +136,7 @@ pub type On<'a> = &'a (dyn Fn(usize, bool, u64) + Sync);
 /// Says that the game has to start again, or that it runs again
 pub type Note<'a> = &'a (dyn Fn(Option<String>) + Sync);
 
-/// Records moments of the same demo in one game. `done` gets the result of every one, on another thread and as soon as
+/// Records moments, those on the same map in one game. `done` gets the result of every one, on another thread and as soon as
 /// its files are there. `over` is set when the game is closed; the last ones may still be on their way then
 pub fn record(shots: &[&Shot], on: On, note: Note, done: &(dyn Fn(usize, Result<(), String>) + Sync), over: &AtomicBool) -> Result<(), String> {
     let Some(first) = shots.first() else { return Ok(()) };
@@ -143,7 +146,7 @@ pub fn record(shots: &[&Shot], on: On, note: Note, done: &(dyn Fn(usize, Result<
     let (pool, rest) = (threads()?, threads()?);
     let data = first.csgo.join("csgo").join(DATA);
     let _ = fs::remove_dir_all(&data);
-    let mut plans: Vec<Option<Plan>> = shots.iter().enumerate().map(|(i, s)| plan(s).map_err(|e| done(i, Err(e))).ok()).collect();
+    let mut plans: Vec<Option<Plan>> = shots.iter().enumerate().map(|(i, s)| plan(i, s).map_err(|e| done(i, Err(e))).ok()).collect();
     std::thread::scope(|sc| {
         let (tx, rx) = mpsc::channel::<(usize, Plan)>();
         sc.spawn(move || {
@@ -153,10 +156,13 @@ pub fn record(shots: &[&Shot], on: On, note: Note, done: &(dyn Fn(usize, Result<
                 done(i, r);
             }
         });
-        let mut game = None;
+        let mut game: Option<Game> = None;
+        let mut maps: Vec<&str> = Vec::new();
+        for s in shots { if !maps.contains(&s.map.as_str()) { maps.push(&s.map); } }
         let mut all = || -> Result<(), String> {
-            for picture in [true, false] {
-                for (i, slot) in plans.iter_mut().enumerate() {
+            for (map, picture) in maps.iter().flat_map(|m| [(*m, true), (*m, false)]) {
+                if picture && let Some(g) = game.take() { g.quit(false); }
+                for (i, slot) in plans.iter_mut().enumerate().filter(|(i, _)| shots[*i].map == map) {
                     let Some(p) = slot else { continue };
                     let t = std::time::Instant::now();
                     let res = p.recorded(&mut game, &pool, picture, &|d| on(i, picture, d), note);
@@ -185,13 +191,14 @@ pub fn record(shots: &[&Shot], on: On, note: Note, done: &(dyn Fn(usize, Result<
     })
 }
 
-fn plan(s: &Shot) -> Result<Plan<'_>, String> {
+fn plan(i: usize, s: &Shot) -> Result<Plan<'_>, String> {
     if s.map.is_empty() || !s.map.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') { return Err(t!("unknown map {m}", m = s.map)); }
     let data = s.dir.join("data");
     let clip = Clip::read(&data.join("clip.txt"));
     let wanted: Vec<bool> = (0..s.frames).map(|k| s.seen(true, k) || s.layered(k)).collect();
     let (from, end) = wanted.iter().position(|w| *w).zip(wanted.iter().rposition(|w| *w).map(|k| k + 1)).ok_or("CS:GO is not in this clip")?;
-    let speed = put_data(s, &data, &clip, end)?;
+    let name = format!("{i}_{}", s.from);
+    let speed = put_data(s, &name, &data, &clip, end)?;
     let ticks = speed.len() as i64;
     let out = s.dir.join("csgo");
     let raw = out.join("raw");
@@ -200,13 +207,13 @@ fn plan(s: &Shot) -> Result<Plan<'_>, String> {
     for d in if split { &["raw", "clean", "hudlayer"][..] } else if s.windows.is_empty() { &["raw", "hud"][..] } else { &["raw", "hud", "color", "depth", "hudlayer"] } { fs::create_dir_all(out.join(d)).map_err(|e| e.to_string())?; }
     let to = end.min((ticks * s.fps as i64 / TICK as i64) as usize);
     if from >= to { return Err(t!("the transition starts after the end of the moment").into()); }
-    Ok(Plan { s, clip, ticks, speed, from, to, layers: (0..to).map(|k| s.layered(k)).collect(), wanted, out, raw, money: Vec::new() })
+    Ok(Plan { s, name, clip, ticks, speed, from, to, layers: (0..to).map(|k| s.layered(k)).collect(), wanted, out, raw, money: Vec::new() })
 }
 
 /// Copies the exported moment to the plugin and adds what only the CS:GO side needs. Returns how fast
 /// the picture moves on every tick
-fn put_data(s: &Shot, data: &Path, clip: &Clip, end: usize) -> Result<Vec<f64>, String> {
-    let to = s.csgo.join("csgo").join(DATA).join(s.from.to_string());
+fn put_data(s: &Shot, name: &str, data: &Path, clip: &Clip, end: usize) -> Result<Vec<f64>, String> {
+    let to = s.csgo.join("csgo").join(DATA).join(name);
     let e = |e: std::io::Error| t!("could not write {path}: {e}", path = to.display(), e);
     let _ = fs::remove_dir_all(&to);
     fs::create_dir_all(&to).map_err(e)?;
@@ -407,7 +414,7 @@ impl Plan<'_> {
         let start = self.from as i64 * TICK as i64 / self.s.fps as i64;
         // a player outside of the world of this map freezes the game
         let at = g.mark();
-        g.con(&[format!("fr_load {DATA}/{}", self.s.from), format!("fr_check {start}")], 300)?;
+        g.con(&[format!("fr_load {DATA}/{}", self.name), format!("fr_check {start}")], 300)?;
         let log = g.wait("CHECK pov start", at, 60, &mut |_| Ok(0))?;
         let line = log.lines().rfind(|l| l.contains("CHECK pov start")).unwrap_or_default().trim().to_string();
         if !line.ends_with("ok") { log::warn!("{line}"); }

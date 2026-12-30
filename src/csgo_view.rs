@@ -1,12 +1,13 @@
 // CS:GO tab: a demo moment that starts in CS2 and turns into CS:GO on the way. The backend is core::csgo
-// (setup of the game folder, recording in both games, the transition). Demo, player and moments are shared
-// with the Demo tab; progress comes from a background thread into a queue that the window drains on a timer.
+// (setup of the game folder, recording in both games, the transition). The open demo and its player are shared
+// with the Demo tab, picked moments stay when another demo is opened; progress comes from a background thread into a queue that the window drains on a timer.
 use crate::bodycam_view::{bar, empty, fmt_dur, hoverable};
 use crate::{ACC, DIM, HEAD, LINE_HI, MONO, MONO_B, RED, TEAL, TEXT, UI_M, WARN};
 use crate::{App, H, Msg, blocking, ca, col, home, mix, white};
 use clipforge_core::csgo::timing::{At, Turns};
-use clipforge_core::csgo::{self, Cfg, Ev, Job, Mode, Play, Style, install};
+use clipforge_core::csgo::{self, Cfg, Ev, Job, Mode, Pick, Picked, Play, Source, Style, install};
 use clipforge_core::demo::Clip;
+use clipforge_core::i18n::plural;
 use clipforge_core::rec::overlay::OverlayState;
 use iced::gradient::Linear;
 use iced::widget::{Space, column, container, image, row, slider, space, stack, text};
@@ -17,9 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const STEAM_INSTALL: &str = "steam://install/4465480";
-/// About how many seconds a clip of this length takes. Measured on an RX 9070 GRE with three moments of 54 s, 12 s of them
+/// About how many seconds a clip of this length takes, from so many demos and maps. Measured on an RX 9070 GRE with three moments of 54 s, 12 s of them
 /// in CS:GO, at 1440x1080: 6 minutes
-fn seconds(c: &Cfg, length: f64) -> f64 {
+fn seconds(c: &Cfg, length: f64, (demos, maps): (usize, usize)) -> f64 {
     // parts of the clip that are seen in CS2 and in CS:GO
     let (cs2, csgo) = match (c.mode, c.play) {
         (Mode::Csgo, _) => (0.0, 1.0),
@@ -29,8 +30,8 @@ fn seconds(c: &Cfg, length: f64) -> f64 {
         (Mode::ToCs2, Play::One) => (1.0, 0.65),
     };
     let size = (c.size.0 * c.size.1) as f64 / (960.0 * 720.0);
-    // every game starts and loads the map once; CS2 plays the whole clip for the sound
-    let start = 10.0 + if cs2 > 0.0 { 22.0 } else { 0.0 } + 45.0;
+    // CS2 starts once for every demo and CS:GO for every map; CS2 plays the whole clip for the sound
+    let start = 10.0 + if cs2 > 0.0 { 22.0 * demos as f64 } else { 0.0 } + 45.0 * maps as f64;
     start + length * (2.5 * cs2 + 3.6 * csgo + 0.4) * (0.6 + 0.4 * size) * c.fps as f64 / csgo::FPS as f64
 }
 
@@ -58,12 +59,14 @@ const HV_HAND: u32 = 76; // +0/+1
 const HV_STYLE: u32 = 80; // +0 different ones, +1 + i
 const HV_SAME: u32 = 90;
 const HV_MIX: u32 = 91;
+const HV_CLEAR: u32 = 92;
 const HV_COUNT: u32 = 40; // +0 auto, +n
 const HV_PLAYER: u32 = 200; // +i
 const HV_MO: u32 = 1000; // + round, 3D preview + 1000
 const HV_GAPS: u32 = 4000; // +0/+1
-const HV_KILL: u32 = 10000; // + 64 * round + kill
+const HV_KILL: u32 = 10000; // + 64 * moment + kill
 const HV_WHICH: u32 = 20000; // + number of the switch
+const HV_LIST: u32 = 30000; // + 4 * moment + earlier, later, remove
 
 /// Most switches that are offered as a number
 const MOST: usize = 6;
@@ -112,7 +115,14 @@ pub enum CgMsg {
     Steam,
     Install,
     Remove,
+    /// a round of the open demo comes into the clip, or goes
     Pick(u32),
+    /// a moment of the clip goes
+    Drop(usize),
+    /// all of them go
+    Clear,
+    /// a moment changes places with the next one
+    Swap(usize),
     /// the rounds without the dead time between their kills
     CutGaps(bool),
     /// how many switches; None is automatic
@@ -162,8 +172,8 @@ pub struct CgUi {
     moment: (usize, usize),
     /// what `run` is about, as a part of the whole render, percent
     share: (f32, f32),
-    /// picked rounds for the "demo|player" pair; reset when that changes
-    pick: Option<(String, Vec<u32>)>,
+    /// the moments of the clip in their order
+    pub(crate) pick: Vec<Picked>,
     /// where the games change
     turns: Turns,
     /// number of the switch whose transition is being chosen
@@ -176,7 +186,7 @@ pub struct CgUi {
 
 impl Default for CgUi {
     fn default() -> Self {
-        CgUi { cfg: csgo::load_cfg(), peek: Default::default(), st: None, checking: false, inst: None, inst_err: None, note: None, run: None, result: None, err: None, warn: None, moment: (0, 1), share: (0.0, 0.0), pick: None, turns: Turns::Auto, which: 0, demos: None, auto: std::env::var("CLIPFORGE_CSGO").ok() }
+        CgUi { cfg: csgo::load_cfg(), peek: Default::default(), st: None, checking: false, inst: None, inst_err: None, note: None, run: None, result: None, err: None, warn: None, moment: (0, 1), share: (0.0, 0.0), pick: if cfg!(test) { Vec::new() } else { csgo::load_picked() }, turns: Turns::Auto, which: 0, demos: None, auto: std::env::var("CLIPFORGE_CSGO").ok() }
     }
 }
 
@@ -200,6 +210,12 @@ fn stage_name(s: &str) -> &'static str {
 pub(crate) fn save_cfg(c: &csgo::Cfg) {
     if !cfg!(test) {
         csgo::save_cfg(c);
+    }
+}
+
+fn save_pick(list: &[Picked]) {
+    if !cfg!(test) {
+        csgo::save_picked(list);
     }
 }
 
@@ -247,23 +263,58 @@ impl App {
         (self.cg.run.is_some() || self.cg.inst.is_some() || self.cg.auto.is_some()).then(|| iced::time::every(Duration::from_millis(250)).map(|_| Msg::Cg(CgMsg::Poll)))
     }
 
-    fn cg_key(&self) -> String {
-        format!("{}|{}", self.demo.parsed.as_ref().map_or("", |p| p.path.as_str()), self.demo_player().unwrap_or_default())
+    /// Whether a moment is of the open demo and the player whose rounds are shown
+    pub(crate) fn cg_open(&self, p: &Picked) -> bool {
+        self.demo.opening.is_none() && self.demo.parsed.as_ref().is_some_and(|d| d.path == p.demo) && self.demo_player().as_ref() == Some(&p.clip.steamid)
     }
 
-    /// The picked rounds in their order
-    fn cg_sel(&self) -> Vec<&Clip> {
-        let key = self.cg_key();
-        let Some((_, rounds)) = self.cg.pick.as_ref().filter(|(k, _)| *k == key) else { return Vec::new() };
-        self.bc_clips().into_iter().filter(|c| rounds.contains(&c.round)).collect()
+    /// Rounds of a demo that are in the clip
+    pub(crate) fn cg_rounds(&self, demo: &str) -> Vec<String> {
+        self.cg.pick.iter().filter(|p| p.demo.eq_ignore_ascii_case(demo)).map(|p| format!("R{:02}", p.clip.round)).collect()
     }
 
-    /// Whose skins the list shows: demo, player and the ticks of the picked moments
-    pub(crate) fn cg_skins(&self) -> Option<(String, String, Vec<(u32, u32)>)> {
-        let (sel, p) = (self.cg_sel(), self.demo.parsed.as_ref()?);
-        map_info(&self.bc_map())?;
-        let ranges: Vec<(u32, u32)> = sel.iter().map(|c| (c.start.max(0) as u32, c.end.max(0) as u32)).collect();
-        (!ranges.is_empty()).then_some((p.path.clone(), self.demo_player()?, ranges))
+    /// Puts a round of the open demo into the clip, or takes it out
+    fn cg_pick(&mut self, round: u32) {
+        let map = self.bc_map();
+        let (Some(demo), Some(_)) = (self.demo.parsed.as_ref(), map_info(&map)) else { return };
+        let Some(clip) = self.bc_clips().into_iter().find(|c| c.round == round).cloned() else { return };
+        let player = demo.players.iter().find(|p| p.id == clip.steamid).map_or(String::new(), |p| p.name.clone());
+        let demo = demo.path.clone();
+        let list = &mut self.cg.pick;
+        if let Some(i) = list.iter().position(|p| p.demo == demo && p.clip.steamid == clip.steamid && p.clip.round == round) {
+            list.remove(i);
+            return;
+        }
+        // the rounds of a demo in the order of the match, another demo at the end
+        let next = list.iter().position(|p| p.demo == demo && p.clip.round > round);
+        let at = next.or(list.iter().rposition(|p| p.demo == demo).map(|i| i + 1)).unwrap_or(list.len());
+        list.insert(at, Picked { demo, map, player, clip });
+    }
+
+    /// How many demos the clip has, and how many maps
+    fn cg_sources(&self) -> (usize, usize) {
+        let list = &self.cg.pick;
+        let first = |same: &dyn Fn(&Picked, &Picked) -> bool| list.iter().enumerate().filter(|(i, p)| !list[..*i].iter().any(|o| same(o, p))).count();
+        (first(&|a, b| a.demo == b.demo), first(&|a, b| a.map == b.map))
+    }
+
+    /// Players of the clip with the number of their moments, in the order of the clip
+    fn cg_players(&self) -> Vec<(&str, &str, usize)> {
+        let mut all: Vec<(&str, &str, usize)> = Vec::new();
+        for p in &self.cg.pick {
+            match all.iter_mut().find(|a| a.0 == p.clip.steamid) {
+                Some(a) => a.2 += 1,
+                None => all.push((&p.clip.steamid, &p.player, 1)),
+            }
+        }
+        all
+    }
+
+    /// Name of a moment: its round, and its place in the list when there are several demos or players
+    fn cg_name(&self, i: usize) -> String {
+        let Some(p) = self.cg.pick.get(i) else { return String::new() };
+        let round = format!("R{:02}", p.clip.round);
+        if self.cg.pick.iter().any(|o| o.demo != p.demo || o.clip.steamid != p.clip.steamid) { format!("{}. {} · {round}", i + 1, home::map_name(&p.map)) } else { round }
     }
 
     /// Kill ticks of a moment in their order
@@ -275,7 +326,7 @@ impl App {
 
     /// Kill ticks of every moment of the clip, and where the games change
     pub(crate) fn cg_picked(&self) -> Option<(Vec<Vec<i64>>, Turns)> {
-        let moments: Vec<Vec<i64>> = self.cg_sel().into_iter().map(Self::cg_ticks).collect();
+        let moments: Vec<Vec<i64>> = self.cg.pick.iter().map(|p| Self::cg_ticks(&p.clip)).collect();
         (!moments.is_empty() && moments.iter().all(|m| !m.is_empty())).then(|| (moments, self.cg.turns.clone()))
     }
 
@@ -296,9 +347,10 @@ impl App {
 
     pub(crate) fn cg_update(&mut self, m: CgMsg) -> Task<Msg> {
         self.now = Instant::now();
-        if matches!(m, CgMsg::Pick(_) | CgMsg::CutGaps(_) | CgMsg::Count(_) | CgMsg::Turn(_) | CgMsg::Mode(_) | CgMsg::Play(_) | CgMsg::Freeze(_) | CgMsg::Style(_) | CgMsg::SameStyle | CgMsg::MixStyles) {
+        if matches!(m, CgMsg::Pick(_) | CgMsg::Drop(_) | CgMsg::Clear | CgMsg::Swap(_) | CgMsg::CutGaps(_) | CgMsg::Count(_) | CgMsg::Turn(_) | CgMsg::Mode(_) | CgMsg::Play(_) | CgMsg::Freeze(_) | CgMsg::Style(_) | CgMsg::SameStyle | CgMsg::MixStyles) {
             self.music_stale();
         }
+        let changed = matches!(m, CgMsg::Pick(_) | CgMsg::Drop(_) | CgMsg::Clear | CgMsg::Swap(_));
         // a switch keeps its transition when others come or go
         let kept = matches!(m, CgMsg::Count(_) | CgMsg::Turn(_) | CgMsg::CutGaps(_)).then(|| self.cg_chain(&self.cg.turns));
         match m {
@@ -346,14 +398,30 @@ impl App {
                 std::thread::spawn(move || push(CEv::InstDone(install::remove(&dir))));
             }
             CgMsg::Pick(r) => {
-                let key = self.cg_key();
-                let mut rounds = self.cg.pick.take().filter(|p| p.0 == key).map(|p| p.1).unwrap_or_default();
-                match rounds.iter().position(|x| *x == r) {
-                    Some(i) => drop(rounds.remove(i)),
-                    None => rounds.push(r),
-                }
-                self.cg.pick = Some((key, rounds));
+                self.cg_pick(r);
                 self.cg.turns = Turns::Auto;
+            }
+            CgMsg::Drop(i) => {
+                if i < self.cg.pick.len() {
+                    self.cg.pick.remove(i);
+                }
+                self.cg.turns = Turns::Auto;
+            }
+            CgMsg::Clear => {
+                self.cg.pick.clear();
+                self.cg.turns = Turns::Auto;
+            }
+            CgMsg::Swap(i) => {
+                if i + 1 < self.cg.pick.len() {
+                    self.cg.pick.swap(i, i + 1);
+                    // the switches stay on their kills
+                    if let Turns::Kills(v) = &mut self.cg.turns {
+                        for at in v.iter_mut() {
+                            at.0 = if at.0 == i { i + 1 } else if at.0 == i + 1 { i } else { at.0 };
+                        }
+                        v.sort_unstable();
+                    }
+                }
             }
             CgMsg::CutGaps(on) => {
                 self.cg.cfg.cut_gaps = on;
@@ -429,6 +497,7 @@ impl App {
             CgMsg::Reveal(p) => crate::render_view::reveal(&p),
             CgMsg::Poll => return self.cg_poll(),
         }
+        if changed { save_pick(&self.cg.pick); }
         if let Some(old) = kept {
             let styles = std::mem::take(&mut self.cg.cfg.styles);
             let find = |at: &At| old.iter().position(|o| o.0 == *at).and_then(|i| styles.get(i).copied().flatten());
@@ -470,7 +539,7 @@ impl App {
             let want = self.cg.auto.take().unwrap_or_default();
             if let Some((id, rounds)) = want.split_once(' ') {
                 self.demo.player = Some(id.into());
-                self.cg.pick = Some((self.cg_key(), rounds.split(',').filter_map(|r| r.parse().ok()).collect()));
+                rounds.split(',').filter_map(|r| r.parse().ok()).for_each(|r| self.cg_pick(r));
                 self.cg_start();
             }
         }
@@ -478,17 +547,15 @@ impl App {
     }
 
     fn cg_start(&mut self) {
-        let (Some((moments, turns)), Some(p), Some(id)) = (self.cg_picked(), self.demo.parsed.as_ref(), self.demo_player()) else { return };
+        let Some((kills, turns)) = self.cg_picked() else { return };
         if self.cg.run.is_some() {
             return;
         }
         let cfg = &self.cg.cfg;
         let paths = &self.settings.paths;
+        let source = |p: &Picked| Source { demo: p.demo.clone(), steamid: p.clip.steamid.clone(), map: p.map.clone(), skins: clipforge_core::skincat::choice(&p.demo, &p.clip.steamid) };
         let job = Job {
-            demo: p.path.clone(),
-            steamid: id.clone(),
-            map: self.bc_map(),
-            moments,
+            moments: self.cg.pick.iter().zip(kills).map(|(p, kills)| Pick { source: source(p), kills }).collect(),
             cut_gaps: cfg.cut_gaps,
             turns,
             mode: cfg.mode,
@@ -501,7 +568,6 @@ impl App {
             fps: cfg.fps,
             hq: cfg.hq,
             blur: cfg.blur,
-            skins: clipforge_core::skincat::choice(&p.path, &id),
             right_hand: cfg.right_hand,
             cs2: paths.cs2.clone(),
             csgo: cfg.csgo.clone(),
@@ -568,7 +634,7 @@ impl App {
             page = page.push(self.rise(self.cg_setup(), self.enter(0.04)));
         }
         page = page.push(self.rise(self.cg_moment_card(), self.enter(0.07)));
-        if self.cg_skins().is_some() {
+        if !self.cg.pick.is_empty() {
             page = page.push(self.rise(self.skins_csgo(), self.enter(0.085)));
         }
         page = page.extend([
@@ -700,7 +766,7 @@ impl App {
         if listed {
             let file = self.chip_btn(H::Cg(HV_FILE), t!("Choose .dem"), Msg::Demo(crate::demo_view::DMsg::Pick));
             let btns: Element<Msg> = if open { row![self.cg_btn(HV_DEMO, t!("Back to the moments"), CgMsg::Demos(false)), file].spacing(8).into() } else { file };
-            let (_, list) = self.recent_list(|m| map_info(m).is_some(), btns);
+            let (_, list) = self.recent_list(self.all_demos(), |m| map_info(m).is_some(), btns);
             body = body.push(text(t!("Demos on maps that CS:GO has. A file can also be dropped into the window.")).size(13).color(col(DIM))).push(list);
         } else if d.opening.is_some() || map.is_empty() {
             body = body.push(text(if self.demo.unpacking { t!("unpacking...") } else { t!("reading the demo...") }).font(MONO).size(12).color(col(DIM)));
@@ -710,7 +776,8 @@ impl App {
                 vec![self.ghost_btn(H::Cg(HV_DEMO), t!("Another demo").into(), Msg::Cg(CgMsg::Demos(true)))],
             ));
         } else {
-            change = Some(self.cg_btn(HV_DEMO, t!("Change demo"), CgMsg::Demos(true)));
+            let name = if self.cg.pick.is_empty() { t!("Change demo") } else { t!("+ moments from another demo") };
+            change = Some(self.cg_btn(HV_DEMO, name, CgMsg::Demos(true)));
             if map_info(&map) == Some(false) {
                 body = body.push(text(t!("{map} was rebuilt for CS2: walls and passages are in other places, so the clip may look bad.", map = home::map_name(&map))).size(13).color(col(WARN)));
             }
@@ -718,24 +785,70 @@ impl App {
             if clips.is_empty() {
                 body = body.push(text(t!("This player has no moments, pick another one.")).size(13.5).color(col(DIM)));
             } else {
-                let sel: Vec<u32> = self.cg_sel().iter().map(|c| c.round).collect();
+                let sel: Vec<u32> = self.cg.pick.iter().filter(|p| self.cg_open(p)).map(|p| p.clip.round).collect();
                 let cards = clips
                     .iter()
                     .map(|c| {
-                        let sub = clipforge_core::i18n::plural(c.kill_ticks.len() as u64, "{n} kill", "{n} kills");
+                        let sub = plural(c.kill_ticks.len() as u64, "{n} kill", "{n} kills");
                         self.moment_tile(c, sel.contains(&c.round), H::Cg(HV_MO + c.round), H::Cg(HV_MO + 1000 + c.round), sub, Msg::Cg(CgMsg::Pick(c.round)))
                     })
                     .collect();
                 body = body.push(crate::demo_view::grid(cards, 4));
-                body = body.push(text(t!("Pick one moment or several: they go into one clip in the order of the match.")).size(12).color(col(DIM)));
-            }
-            body = body.push(self.cg_parts());
-            if self.cg.cfg.mode != Mode::Csgo && self.cg.cfg.play == Play::One && self.cg_picked().is_some() {
-                body = body.push(self.cg_turns());
+                body = body.push(text(t!("Pick one moment or several, also of other players and from other demos: they all go into one clip.")).size(12).color(col(DIM)));
             }
         }
-        let meta = if open { if map.is_empty() { "...".into() } else { home::map_name(&map) } } else { t!("no demo open").into() };
+        // what is picked already stays there while another demo is looked for
+        body = body.push(self.cg_list()).push(self.cg_parts());
+        if self.cg.cfg.mode != Mode::Csgo && self.cg.cfg.play == Play::One && self.cg_picked().is_some() {
+            body = body.push(self.cg_turns());
+        }
+        let from = d.parsed.as_ref().filter(|_| d.opening.is_none()).map_or(String::new(), |p| self.match_name(&p.path));
+        let meta = if open { if map.is_empty() { "...".into() } else { format!("{} · {from}", home::map_name(&map)) } } else { t!("no demo open").into() };
         self.card_with(t!("Moment"), meta, change, body, Length::Fill)
+    }
+
+    /// The moments of the clip in their order; None: the tiles above show the same
+    fn cg_list(&self) -> Option<Element<'_, Msg>> {
+        let list = &self.cg.pick;
+        if list.len() < 2 && list.iter().all(|p| self.cg_open(p)) { return None; }
+        let small = |id: u32, sign: &'static str, m: CgMsg| {
+            let id = H::Cg(id);
+            let h = self.hv(id);
+            let b = container(text(sign).font(MONO_B).size(13).color(mix(col(DIM), Color::WHITE, h))).center_x(26).center_y(26).style(move |_| container::Style {
+                background: Some(Background::Color(white(0.02 + 0.05 * h))),
+                border: Border { color: mix(col(LINE_HI), ca(ACC, 0.6), h), width: 1.0, radius: 7.0.into() },
+                ..Default::default()
+            });
+            hoverable(b, id, Msg::Cg(m))
+        };
+        let players = self.cg_players();
+        // with several players the ones who aren't the main one stand out
+        let me = self.my_steamid();
+        let main = players.iter().find(|p| p.0 == me).or(players.first()).map_or("", |p| p.0);
+        let cards = list.iter().enumerate().map(|(i, p)| {
+            let id = HV_LIST + 4 * i as u32;
+            let title = text(format!("R{:02} · {}K", p.clip.round, p.clip.kill_ticks.len())).font(UI_M).size(13.5).color(col(TEXT)).wrapping(text::Wrapping::None);
+            let about = column![
+                row![crate::demo_view::map_tag(&p.map), title].spacing(8).align_y(iced::Alignment::Center),
+                text(p.player.clone()).font(UI_M).size(13).color(col(if p.clip.steamid == main { TEXT } else { WARN })).wrapping(text::Wrapping::None),
+                text(self.match_name(&p.demo)).font(MONO).size(10.5).color(col(DIM)).wrapping(text::Wrapping::None),
+            ].spacing(5);
+            let mut r = row![text((i + 1).to_string()).font(MONO_B).size(13).color(col(ACC)).width(20), container(about).width(Length::Fill).clip(true)].spacing(8).align_y(iced::Alignment::Center);
+            if i > 0 { r = r.push(small(id, "←", CgMsg::Swap(i - 1))); }
+            if i + 1 < list.len() { r = r.push(small(id + 1, "→", CgMsg::Swap(i))); }
+            container(r.push(small(id + 2, "×", CgMsg::Drop(i)))).padding([8, 10]).width(Length::Fill).style(|_| container::Style {
+                background: Some(Background::Color(white(0.02))),
+                border: Border { color: col(LINE_HI), width: 1.0, radius: 10.0.into() },
+                ..Default::default()
+            }).into()
+        }).collect();
+        let head = row![
+            text(t!("In the clip")).size(14).color(col(TEXT)),
+            text(t!("The clip goes in this order, the arrows change it.")).size(12).color(col(DIM)).width(Length::Fill),
+            self.cg_btn(HV_CLEAR, t!("Remove all"), CgMsg::Clear),
+        ].spacing(12).align_y(iced::Alignment::Center);
+        let next = text(t!("This is enough for a clip. Everything below is optional, the button that makes it is at the very bottom.")).size(12).color(col(TEAL));
+        Some(column![head, crate::demo_view::grid(cards, 3), next].spacing(8).into())
     }
 
     /// Whole rounds or without their dead time; None: the kills are so close together that it makes no difference
@@ -768,10 +881,10 @@ impl App {
             let (name, c) = game(csgo);
             text(format!("→ {name}")).font(MONO_B).size(12).color(col(c))
         };
-        for (m, c) in self.cg_sel().into_iter().enumerate() {
-            let ticks = Self::cg_ticks(c);
+        for (m, p) in self.cg.pick.iter().enumerate() {
+            let ticks = Self::cg_ticks(&p.clip);
             let (name, color) = game(csgo_now);
-            let mut r = row![label(format!("R{:02}", c.round)), text(name).font(MONO_B).size(12).color(col(color))].spacing(8).align_y(iced::Alignment::Center);
+            let mut r = row![label(self.cg_name(m)), text(name).font(MONO_B).size(12).color(col(color))].spacing(8).align_y(iced::Alignment::Center);
             let mut k = 0;
             while k < ticks.len() {
                 // kills with one shot are one button
@@ -783,7 +896,7 @@ impl App {
                     r = r.push(flip(csgo_now));
                 }
                 let name = if end - k > 1 { t!("Kills {a}-{b}", a = k + 1, b = end) } else { t!("Kill {n}", n = k + 1) };
-                r = r.push(self.cg_opt(HV_KILL + 64 * c.round + k as u32, name, here.is_some(), CgMsg::Turn(at)));
+                r = r.push(self.cg_opt(HV_KILL + (64 * m + k) as u32, name, here.is_some(), CgMsg::Turn(at)));
                 if here.is_some_and(|t| !t.1) {
                     csgo_now = !csgo_now;
                     r = r.push(flip(csgo_now));
@@ -893,12 +1006,10 @@ impl App {
             let text = text(t!("Pick a moment first: every switch of the clip gets a card here, and each one its own transition.")).size(13).color(col(DIM));
             return self.card(t!("Transitions"), "...".into(), text, Length::Fill);
         }
-        let sel = self.cg_sel();
         let mine = |i: usize| c.styles.get(i).copied().flatten();
         let cards = chain.iter().zip(&looks).enumerate().map(|(i, (((m, k), before), look))| {
-            let clip = sel.get(*m);
             let place = if *before { t!("before kill {n}", n = k + 1) } else { t!("kill {n}", n = k + 1) };
-            let place = format!("R{:02} · {place}", clip.map_or(0, |c| c.round));
+            let place = format!("{} · {place}", self.cg_name(*m));
             self.cg_switch(i, i == which, place, *look, mine(i))
         });
         // few cards are bigger
@@ -920,7 +1031,7 @@ impl App {
             let mix = self.cg_btn(HV_MIX, t!("Different everywhere"), CgMsg::MixStyles);
             body = body.push(row![text(t!("Click a switch and choose how the games change there.")).size(12).color(col(DIM)).width(Length::Fill), same, mix].spacing(8).align_y(iced::Alignment::Center));
         }
-        let meta = clipforge_core::i18n::plural(chain.len() as u64, "{n} switch", "{n} switches");
+        let meta = plural(chain.len() as u64, "{n} switch", "{n} switches");
         self.card(t!("Transitions"), meta, body, Length::Fill)
     }
 
@@ -957,7 +1068,12 @@ impl App {
 
     fn cg_launch(&self) -> Element<'_, Msg> {
         let c = &self.cg;
-        let sel = self.cg_sel();
+        let (demos, maps) = self.cg_sources();
+        let what = match self.cg.pick.as_slice() {
+            [] => t!("no moment picked").to_string(),
+            v if demos > 1 => format!("{} · {}", plural(v.len() as u64, "{n} moment", "{n} moments"), plural(demos as u64, "{n} demo", "{n} demos")),
+            v => v.iter().map(|p| format!("R{:02} · {}K", p.clip.round, p.clip.kill_ticks.len())).collect::<Vec<_>>().join(" + "),
+        };
         let picked = self.cg_picked().map(|p| p.0).unwrap_or_default();
         let pct = match c.run {
             Some(run) => percent(run, c.share),
@@ -969,14 +1085,14 @@ impl App {
             None if c.result.is_some() => t!("done").to_string(),
             None => t!("waiting").to_string(),
         };
-        let mut info = row![text(if sel.is_empty() { t!("no moment picked").to_string() } else { sel.iter().map(|m| format!("R{:02} · {}K", m.round, m.kill_ticks.len())).collect::<Vec<_>>().join(" + ") }).font(MONO).size(13).color(col(TEXT))].spacing(16);
+        let mut info = row![text(what).font(MONO).size(13).color(col(TEXT))].spacing(16);
         if !picked.is_empty() {
             let length: f64 = picked.iter().map(|m| csgo::length(m, c.cfg.cut_gaps)).sum();
-            info = info.push(text(t!("clip {len}, render ≈ {time}", len = fmt_dur(length), time = fmt_dur(seconds(&c.cfg, length)))).font(MONO).size(13).color(col(DIM)));
+            info = info.push(text(t!("clip {len}, render ≈ {time}", len = fmt_dur(length), time = fmt_dur(seconds(&c.cfg, length, (demos, maps))))).font(MONO).size(13).color(col(DIM)));
         }
         info = info.push(space::horizontal()).push(text(state).font(MONO_B).size(13).color(col(ACC)));
         let ready = c.st.as_ref().is_some_and(|s| s.ready()) && c.inst.is_none();
-        let can = ready && !picked.is_empty() && map_info(&self.bc_map()).is_some();
+        let can = ready && !picked.is_empty();
         let mut btns = row![].spacing(8).align_y(iced::Alignment::Center);
         if c.run.is_some() {
             btns = btns.push(self.ghost_btn(H::Cg(HV_STOP), t!("Stop").into(), Msg::Cg(CgMsg::Stop)));
@@ -993,10 +1109,15 @@ impl App {
             row![text(format!("{pct:.0}%")).font(MONO).size(11.5).color(col(DIM)), space::horizontal(), btns].align_y(iced::Alignment::Center),
             text(match c.cfg.mode {
             Mode::Csgo => t!("CS:GO opens by itself. Close both games before you start and don't play until the clip is ready."),
-            _ => t!("CS2 and then CS:GO open by themselves, once for every moment. Close both games before you start and don't play until the clip is ready."),
+            _ => t!("CS2 and then CS:GO open by themselves, with several demos more than once. Close both games before you start and don't play until the clip is ready."),
         }).size(12).color(col(DIM)),
         ]
         .spacing(12);
+        let players = self.cg_players();
+        if players.len() > 1 && c.run.is_none() {
+            let who = players.iter().map(|(_, name, n)| format!("{name} ({n})")).collect::<Vec<_>>().join(", ");
+            body = body.push(text(t!("The clip shows different players: {who}. If you want only one of them, take the other moments out in the list above.", who)).size(13).color(col(WARN)));
+        }
         for w in c.note.iter().chain(&c.warn) {
             body = body.push(text(w.clone()).font(MONO).size(12).color(col(WARN)));
         }
@@ -1030,7 +1151,7 @@ mod tests {
         app.demo.player = Some("1".into());
         app.cg = CgUi { cfg: Cfg::default(), ..CgUi::default() };
         app.cg.st = Some(install::Status { csgo: Some("C:/game".into()), metamod: true, sourcemod: true, plugin: true });
-        app.cg.pick = Some((app.cg_key(), vec![4]));
+        app.cg_pick(4);
         app.tab = crate::tab::CSGO;
         drop(app.music_enter());
         // the page has finished coming in
@@ -1177,6 +1298,82 @@ mod tests {
         assert_eq!((app.cg_picked().unwrap().0.len(), games(&app).len(), app.cg_which()), (1, 1, 0));
         send(&mut app, CgMsg::Pick(4));
         assert!(app.cg_picked().is_none());
+    }
+
+    /// Moments of two demos and two players in one clip: opening another demo keeps what is picked.
+    /// CLIPFORGE_DEMOS_PAGE=<png> saves a picture of the page
+    #[test]
+    fn moments_from_several_demos() {
+        let mut app = app();
+        let send = |app: &mut App, m| drop(app.cg_update(m));
+        let list = |app: &App| app.cg.pick.iter().map(|p| (p.demo.clone(), p.clip.steamid.clone(), p.clip.round)).collect::<Vec<_>>();
+        let of = |demo: &str, id: &str, round| (demo.to_string(), id.to_string(), round);
+        send(&mut app, CgMsg::Pick(9));
+        // the other player of the same demo, between the rounds of the first
+        let first = app.demo.parsed.as_mut().unwrap();
+        let other = Clip { steamid: "2".into(), round: 6, ..first.clips[0].clone() };
+        first.clips.push(other);
+        app.demo.player = Some("2".into());
+        send(&mut app, CgMsg::Pick(6));
+        // the same round of another demo on another map
+        let mut second = app.demo.parsed.clone().unwrap();
+        second.path = "second.dem".into();
+        app.demo.parsed = Some(second);
+        app.demo.info = Some(serde_json::json!({ "map": "de_mirage" }));
+        app.demo.player = Some("1".into());
+        assert!(!app.cg.pick.iter().any(|p| app.cg_open(p)));
+        send(&mut app, CgMsg::Pick(4));
+        let all = [of("test.dem", "1", 4), of("test.dem", "2", 6), of("test.dem", "1", 9), of("second.dem", "1", 4)];
+        assert_eq!(list(&app), all);
+        assert_eq!((app.cg_sources(), app.cg_picked().unwrap().0.len(), app.cg_name(3).as_str()), ((2, 2), 4, "4. Mirage · R04"));
+        if let Ok(out) = std::env::var("CLIPFORGE_DEMOS_PAGE") {
+            for f in crate::FONTS {
+                iced::advanced::graphics::text::font_system().write().unwrap().load_font(std::borrow::Cow::Borrowed(f));
+            }
+            if std::env::var("CLIPFORGE_LANG").is_ok_and(|l| l == "ru") {
+                clipforge_core::i18n::set(clipforge_core::i18n::Lang::Ru);
+            }
+            let mut r = iced::futures::executor::block_on(<Renderer as Headless>::new(crate::UI, 14.0.into(), Some("tiny-skia"))).unwrap();
+            let (w, h) = (1180, 3600);
+            drop(app.csgo_page());
+            app.now += Duration::from_secs(3);
+            let mut ui = UserInterface::build(app.csgo_page(), Size::new(w as f32, h as f32), Cache::new(), &mut r);
+            ui.draw(&mut r, &iced::Theme::Dark, &iced::advanced::renderer::Style { text_color: col(TEXT) }, mouse::Cursor::Unavailable);
+            let px = r.screenshot(Size::new(w, h), 1.0, col(crate::BG));
+            ::image::RgbaImage::from_raw(w, h, px).unwrap().save(out).unwrap();
+        }
+        // a chosen switch goes with its moment
+        app.cg.turns = Turns::Kills(vec![(2, 0), (3, 1)]);
+        send(&mut app, CgMsg::Swap(2));
+        assert_eq!((list(&app)[2].clone(), app.cg.turns.clone()), (all[3].clone(), Turns::Kills(vec![(2, 1), (3, 0)])));
+        // the tile of the open demo takes out only its own round
+        send(&mut app, CgMsg::Pick(4));
+        assert_eq!(list(&app), all[..3]);
+        send(&mut app, CgMsg::Drop(1));
+        assert_eq!(list(&app), [all[0].clone(), all[2].clone()]);
+        assert!(app.cg_list().is_some());
+        send(&mut app, CgMsg::Clear);
+        assert!(app.cg_picked().is_none() && app.cg_list().is_none());
+    }
+
+    /// Downloaded matches are offered before they were ever opened, and an opened one only once
+    #[test]
+    fn downloaded_demos_are_in_the_list() {
+        let mut app = app();
+        let demo = |path: &str, at: u64| -> clipforge_core::archive::Demo { serde_json::from_value(serde_json::json!({ "path": path, "file": path, "openedAt": at, "addedAt": at, "info": { "map": "de_nuke" } })).unwrap() };
+        let replay = |path: &str, modified| clipforge_core::replays::Replay { path: path.into(), size: 1, modified, map: "de_dust2".into() };
+        app.arc.list = vec![demo("C:\\replays\\old.dem", 50)];
+        app.hist.replays = vec![replay("C:/Replays/new.dem", 90), replay("C:/Replays/OLD.dem", 95), replay("C:/Replays/1-ABC-1-1.dem", 99)];
+        app.hist.fc = vec![serde_json::from_value(serde_json::json!({ "id": "1-abc", "url": "", "started": 70, "finished": 0, "map": "de_dust2", "score": "13:9", "result": "win", "stats": null })).unwrap()];
+        let all: Vec<(String, u64, String)> = app.all_demos().iter().map(|d| (d.file.clone(), d.opened_at, d.info.as_ref().unwrap().score.clone())).collect();
+        assert_eq!(all, [("new.dem".into(), 90, String::new()), ("1-ABC-1-1.dem".into(), 70, "13:9".into()), ("C:\\replays\\old.dem".into(), 50, String::new())]);
+        // what is in the clip comes first
+        app.cg.pick[0].demo = "C:\\replays\\old.dem".into();
+        assert_eq!((app.all_demos()[0].opened_at, app.cg_rounds("c:\\replays\\OLD.dem")), (50, vec!["R04".to_string()]));
+        assert!(app.match_name("C:/Replays/1-ABC-1-1.dem").starts_with("13:9 · "));
+        assert_eq!(app.match_name("C:/x/other.dem"), "other.dem");
+        app.demo.parsed = None;
+        drop(app.csgo_page());
     }
 
     /// The preview opens over the style under the mouse, tells which one it is and closes behind the mouse.

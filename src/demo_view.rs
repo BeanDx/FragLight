@@ -157,6 +157,16 @@ fn fmt_size(b: u64) -> String {
     if b > 1_000_000 { format!("{:.1} MB", b as f64 / 1e6) } else { format!("{:.0} KB", b as f64 / 1e3) }
 }
 
+fn same_file(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.chars().zip(b.chars()).all(|(a, b)| a.eq_ignore_ascii_case(&b) || matches!((a, b), ('/', '\\') | ('\\', '/')))
+}
+
+/// The first of the wanted players who is in the demo, otherwise the best one
+fn first_player(players: &[demo::Player], wanted: &[String]) -> Option<String> {
+    let found = wanted.iter().find(|id| players.iter().any(|p| p.id == **id));
+    found.cloned().or_else(|| players.first().map(|p| p.id.clone()))
+}
+
 fn file_name(p: &str) -> &str {
     p.rsplit(['\\', '/']).next().unwrap_or(p)
 }
@@ -333,9 +343,14 @@ impl App {
                     Err(e) => return self.demo_failed(e),
                     Ok(b) => {
                         let (p, cached) = *b;
+                        // your own account, then the player chosen before, then your other accounts
+                        let before = self.demo.player.clone().or_else(|| self.cg.pick.last().map(|p| p.clip.steamid.clone()));
+                        let mut wanted = vec![self.my_steamid()];
+                        wanted.extend(before);
+                        wanted.extend(clipforge_core::steam::steam_ids());
                         let d = &mut self.demo;
                         d.fix_note = p.fixed.as_ref().map(|f| f.text());
-                        d.player = p.players.first().map(|p| p.id.clone());
+                        d.player = first_player(&p.players, &wanted);
                         archive::opened(&mut self.arc.list, &p.path, p.size, p.clips.len() as u32);
                         // feats of your own accounts go to the Profile achievements
                         let (bp, bs, bc) = (p.path.clone(), p.size, p.clips.clone());
@@ -661,21 +676,69 @@ impl App {
     /// Recent demos from the archive, click to open. Search by title, file and map.
     fn recent_card(&self) -> Element<'_, Msg> {
         let open = self.chip_btn(H::Dm(HV_ARCHIVE), t!("Open archive"), Msg::Tab(crate::tab::ARCHIVE));
-        let (meta, body) = self.recent_list(|_| true, open);
+        let (meta, body) = self.recent_list(self.arc.list.clone(), |_| true, open);
         self.card(t!("Recent demos"), meta, body, Length::Fill)
     }
 
-    /// Search and cards of the archive's demos whose map passes `fits`, with a button beside the search.
+    /// When the match of a demo was played, as the match history shows it, with its source, score and length. None: it isn't
+    /// in the history
+    fn played(&self, path: &str) -> Option<(u64, &'static str, String, u64)> {
+        let name = file_name(path).to_lowercase();
+        let row = self.hist.rows.iter().find(|x| x.demo.and_then(|i| self.hist.replays.get(i)).is_some_and(|r| same_file(&r.path, path)));
+        // the file has the name of its match
+        let valve = self.hist.vm().iter().find(|v| !v.name.is_empty() && name.contains(&v.name)).map(|v| (v.started, "Valve MM", v.score.clone(), v.duration));
+        let known = valve.or_else(|| self.hist.fc.iter().find(|f| !f.id.is_empty() && name.contains(&f.id.to_lowercase())).map(|f| (f.started, "FACEIT", f.score.clone(), f.finished.saturating_sub(f.started) / 1000)));
+        let (at, source, score, secs) = known.or(row.map(|x| (x.t, "", String::new(), 0)))?;
+        Some((row.map_or(at, |x| x.t), source, score, secs))
+    }
+
+    /// The archive together with demos from the replays folder of CS2 that weren't opened here yet. Demos of the CS:GO clip
+    /// come first, then the latest. A match has the time when it was played, also for a name
+    pub(crate) fn all_demos(&self) -> Vec<archive::Demo> {
+        let known = |r: &&clipforge_core::replays::Replay| !self.arc.list.iter().any(|d| same_file(&d.path, &r.path));
+        let fresh = self.hist.replays.iter().filter(known).map(|r| {
+            let info = archive::Info { map: r.map.clone(), ..Default::default() };
+            archive::Demo { path: r.path.clone(), file: file_name(&r.path).to_string(), title: String::new(), size: r.size, clips: None, info: Some(info), added_at: r.modified, opened_at: r.modified }
+        });
+        let mut all: Vec<archive::Demo> = self.arc.list.iter().cloned().chain(fresh).collect();
+        for d in &mut all {
+            let Some((at, source, score, secs)) = self.played(&d.path) else { continue };
+            d.opened_at = at;
+            if d.title.is_empty() { d.title = home::when(at); }
+            let i = d.info.get_or_insert_default();
+            if i.source.is_empty() { i.source = source.into(); }
+            if i.score.is_empty() { i.score = score; }
+            i.match_sec = i.match_sec.or((secs > 0).then_some(secs));
+        }
+        all.sort_by_key(|d| (self.cg_rounds(&d.path).is_empty() && !self.is_open(&d.path), std::cmp::Reverse(d.opened_at)));
+        all
+    }
+
+    fn is_open(&self, path: &str) -> bool {
+        self.demo.current_path().is_some_and(|p| same_file(p, path))
+    }
+
+    /// Score and time of the match of a demo, or its name
+    pub(crate) fn match_name(&self, path: &str) -> String {
+        let archived = self.arc.list.iter().find(|d| same_file(&d.path, path));
+        let played = self.played(path);
+        let score = archived.and_then(|d| d.info.as_ref()).map(|i| i.score.clone()).filter(|s| !s.is_empty()).or(played.as_ref().map(|p| p.2.clone())).unwrap_or_default();
+        let name = archived.map(|d| d.title.clone()).filter(|t| !t.is_empty()).or(played.map(|p| home::when(p.0))).unwrap_or_else(|| file_name(path).to_string());
+        if score.is_empty() { name } else { format!("{score} · {name}") }
+    }
+
+    /// Search and cards of the demos in `all` whose map passes `fits`, with a button beside the search.
     /// Demos that weren't parsed yet have no map and always pass
-    pub(crate) fn recent_list<'a>(&'a self, fits: impl Fn(&str) -> bool, btn: Element<'a, Msg>) -> (String, Element<'a, Msg>) {
+    pub(crate) fn recent_list<'a>(&'a self, all: Vec<archive::Demo>, fits: impl Fn(&str) -> bool, btn: Element<'a, Msg>) -> (String, Element<'a, Msg>) {
         let d = &self.demo;
         let current = d.parsed.as_ref().map(|p| p.path.to_lowercase());
         let q = d.query.trim().to_lowercase();
-        let list: Vec<&archive::Demo> = self
-            .arc
-            .list
-            .iter()
-            .filter(|a| current.as_deref() != Some(a.path.to_lowercase().as_str()) && (a.map().is_empty() || fits(a.map())))
+        let empty = all.is_empty();
+        // there the open demo is marked and not left out
+        let csgo = self.tab == crate::tab::CSGO;
+        let list: Vec<archive::Demo> = all
+            .into_iter()
+            .filter(|a| (csgo || current.as_deref() != Some(a.path.to_lowercase().as_str())) && (a.map().is_empty() || fits(a.map())))
             .filter(|a| q.is_empty() || a.name().to_lowercase().contains(&q) || a.file.to_lowercase().contains(&q) || home::map_name(a.map()).to_lowercase().contains(&q))
             .collect();
         let total = list.len();
@@ -686,7 +749,7 @@ impl App {
         if let Some(e) = d.error.as_ref().filter(|_| self.tab != crate::tab::DEMO) {
             body = body.push(text(e.clone()).font(MONO).size(12).color(col(RED)));
         }
-        if self.arc.list.is_empty() {
+        if empty {
             body = body.push(text(t!("The archive is empty for now: demos you open show up here so you can reopen them in one click.")).size(13.5).color(col(DIM))).push(btn);
             return (t!("archive is empty").into(), body.into());
         }
@@ -715,7 +778,7 @@ impl App {
         (t!("{total} in the archive", total), body.into())
     }
 
-    fn recent_item<'a>(&self, i: usize, a: &'a archive::Demo) -> Element<'a, Msg> {
+    fn recent_item<'a>(&self, i: usize, a: &archive::Demo) -> Element<'a, Msg> {
         let id = H::Dm(HV_RECENT + i as u32);
         let h = self.hv(id);
         let mut top = row![].spacing(8).align_y(iced::Alignment::Center);
@@ -738,19 +801,32 @@ impl App {
         if let Some(c) = a.clips {
             meta.push(t!("{c} mom.", c));
         }
+        // on the CS:GO tab: whether the demo is open and what is taken from it
+        let csgo = self.tab == crate::tab::CSGO;
+        let taken = if csgo { self.cg_rounds(&a.path) } else { Vec::new() };
+        let open = csgo && self.demo.opening.is_none() && self.is_open(&a.path);
+        let when = home::when(a.opened_at);
+        let note = if !taken.is_empty() {
+            text(t!("in the clip: {rounds}", rounds = taken.join(", "))).font(MONO_B).color(col(TEAL))
+        } else if open {
+            text(t!("open now")).font(MONO_B).color(col(ACC))
+        } else {
+            text(if a.title == when { String::new() } else { when }).font(MONO).color(fade(col(DIM), 0.7))
+        };
         let body = column![
             top,
             text(a.name().to_string()).font(UI_M).size(14).color(mix(col(TEXT), Color::WHITE, h)).wrapping(text::Wrapping::None),
             text(meta.join(" · ")).font(MONO).size(11).color(col(DIM)).wrapping(text::Wrapping::None),
-            text(home::when(a.opened_at)).font(MONO).size(10.5).color(fade(col(DIM), 0.7)),
+            note.size(10.5).wrapping(text::Wrapping::None),
         ]
         .spacing(6);
+        let (line, back) = if !taken.is_empty() { (ca(TEAL, 0.6), ca(TEAL, 0.06)) } else if open { (ca(ACC, 0.6), ca(ACC, 0.05)) } else { (col(LINE), white(0.02)) };
         let b = container(body).padding([12, 14]).width(Length::Fill).clip(true).style(move |_| container::Style {
-            background: Some(Background::Color(mix(white(0.02), ca(ACC, 0.07), h))),
-            border: Border { color: mix(col(LINE), ca(ACC, 0.6), h), width: 1.0, radius: 12.0.into() },
+            background: Some(Background::Color(mix(back, ca(ACC, 0.07), h))),
+            border: Border { color: mix(line, ca(ACC, 0.6), h), width: 1.0, radius: 12.0.into() },
             ..Default::default()
         });
-        hoverable(b, id, Msg::Demo(DMsg::Open(a.path.clone())))
+        hoverable(b, id, if open { Msg::Cg(crate::csgo_view::CgMsg::Demos(false)) } else { Msg::Demo(DMsg::Open(a.path.clone())) })
     }
 
     fn analysis_card(&self) -> Element<'_, Msg> {
@@ -1152,7 +1228,7 @@ impl App {
 }
 
 /// Map label in its color
-fn map_tag<'a>(map: &str) -> Element<'a, Msg> {
+pub(crate) fn map_tag<'a>(map: &str) -> Element<'a, Msg> {
     let tint = col(home::map_tint(map));
     container(text(home::map_name(map)).font(MONO_B).size(11).color(tint))
         .padding([2, 8])
@@ -1189,6 +1265,17 @@ fn hoverable<'a>(e: impl Into<Element<'a, Msg>>, id: H, msg: Msg) -> Element<'a,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn your_own_account_is_chosen_first() {
+        let players: Vec<demo::Player> = ["best", "me", "friend"].iter().map(|id| demo::Player { id: id.to_string(), name: String::new(), kills: 1, slot: None }).collect();
+        let first = |wanted: &[&str]| first_player(&players, &wanted.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        assert_eq!(first(&["me", "friend"]).as_deref(), Some("me"));
+        // not in this demo: the one chosen before stays
+        assert_eq!(first(&["", "friend", "me"]).as_deref(), Some("friend"));
+        assert_eq!(first(&["nobody"]).as_deref(), Some("best"));
+        assert_eq!(first_player(&[], &["me".into()]), None);
+    }
 
     #[test]
     fn packed_demo_is_unpacked_first() {

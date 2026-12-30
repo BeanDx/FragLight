@@ -353,6 +353,11 @@ impl Game {
         Ok(g)
     }
 
+    /// Whether this is the demo that the game has open
+    pub fn plays(&self, demo: &str) -> bool {
+        self.demo == demo.replace('\\', "/")
+    }
+
     /// Opens the demo again in the running game
     pub fn again(&mut self) -> Result<(), String> {
         let t = Instant::now();

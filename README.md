@@ -107,7 +107,7 @@ Seven steps from moments to the finished video: **Moments → Video → Effects 
 
 ### 🕹️ CS2 into CS:GO
 
-The clip starts in CS2 and turns into **CS:GO** on the way: walls, floor, HUD and the gun come apart piece by piece, and the old game is built in their place. The second part is recorded in the real CS:GO, where bots replay the same moment on a local server, with the same view, shots, kills and skins. Six transitions, switches on the kills you choose, split screen, several moments in one clip and music on the beat. Dust2, Mirage, Nuke, Ancient, Anubis and Vertigo fit best.
+The clip starts in CS2 and turns into **CS:GO** on the way: walls, floor, HUD and the gun come apart piece by piece, and the old game is built in their place. The second part is recorded in the real CS:GO, where bots replay the same moment on a local server, with the same view, shots, kills and skins. Six transitions, switches on the kills you choose, split screen, moments from several demos in one clip and music on the beat. Dust2, Mirage, Nuke, Ancient, Anubis and Vertigo fit best.
 
 ### 📹 Bodycam
 
