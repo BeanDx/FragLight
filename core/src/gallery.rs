@@ -31,6 +31,11 @@ fn digits(s: &str) -> Option<u32> {
     (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten()
 }
 
+/// The light copy of a video, made for phones
+pub fn is_phone(name: &str) -> bool {
+    name.strip_suffix(".mp4").is_some_and(|n| n.ends_with(crate::rec::render::PHONE))
+}
+
 pub fn parse_name(name: &str) -> (Option<(i32, u32, u32, u32, u32)>, Option<u32>, u32, u32) {
     let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
     let mut words = stem.split(' ');
@@ -176,6 +181,9 @@ mod tests {
         assert_eq!(parse_name("2026-10-31 02-26-59 R15 4K.mp4"), (Some((2026, 10, 31, 2, 26)), Some(15), 4, 0));
         assert_eq!(parse_name("2026-10-31 02-26-59 reel 3 clips.mp4"), (Some((2026, 10, 31, 2, 26)), None, 0, 3));
         assert_eq!(parse_name("my clip.mp4"), (None, None, 0, 0));
+        // a light copy is told from its video by the name
+        assert_eq!(parse_name("2026-10-31 02-26-59 reel 3 clips (phone).mp4").3, 3);
+        assert_eq!(["R15 4K (phone).mp4", "R15 4K.mp4"].map(super::is_phone), [true, false]);
     }
 
     #[test]

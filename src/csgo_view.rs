@@ -72,7 +72,7 @@ const HV_LIST: u32 = 30000; // + 4 * moment + earlier, later, remove
 const MOST: usize = 6;
 
 /// Motion blur presets: exposure in 60ths of a second
-const BLUR: [(f32, &str); 4] = [(0.0, "No blur"), (1.0, "Normal"), (2.5, "Very strong"), (4.0, "Insane")];
+pub(crate) const BLUR: [(f32, &str); 4] = [(0.0, "No blur"), (1.0, "Normal"), (2.5, "Very strong"), (4.0, "Insane")];
 
 /// Names of the transitions and what one sees, in the order of the list (assets/styles.mjpg has the same)
 pub(crate) const STYLES: [(Style, &str, &str); 6] = [
@@ -1041,7 +1041,7 @@ impl App {
         let (from, to) = if (self.cg.cfg.mode == Mode::ToCsgo) == (i % 2 == 0) { ("CS2", "CS:GO") } else { ("CS:GO", "CS2") };
         let name = clipforge_core::i18n::tr(STYLES[crate::style_peek::button(look).max(1) - 1].1);
         let pic: Element<Msg> = match self.card_shot(i, look) {
-            Some(p) => image(p).width(Length::Fill).content_fit(iced::ContentFit::Contain).border_radius(iced::border::top(9.0)).into(),
+            Some(p) => image(p).width(Length::Fill).content_fit(iced::ContentFit::Contain).border_radius(crate::round_top(9.0)).into(),
             None => Space::new().height(120).into(),
         };
         let number = container(text((i + 1).to_string()).font(MONO_B).size(12).color(Color::WHITE)).padding([3, 9]).style(move |_| container::Style {

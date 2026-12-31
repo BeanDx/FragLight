@@ -1072,6 +1072,8 @@ mod tests {
         assert_eq!(last_tick(&p, Some(69100), Some(69212)), 69096);
         // it was there before the kill: the kill matters more
         assert_eq!(last_tick(&p, None, Some(69010)), 69243);
+        // dead before it starts, the kill is that of a bot the player took over: nothing of it is left
+        assert!(last_tick(&p, Some(p.from), None) < p.from);
     }
 
     #[test]

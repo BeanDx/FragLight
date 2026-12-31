@@ -158,6 +158,9 @@ pub struct Job {
     // 180° "cinema shutter": half the subframes get blended, the trail is half as long and cleaner
     #[serde(default)]
     blur_short: bool,
+    // length of the trail in 60ths of a second. None: a job from before it could be chosen, a frame of the video
+    #[serde(default)]
+    blur_len: Option<f64>,
     // frame rate of the raw footage we build from: our own recording or the last render's
     #[serde(skip)]
     src_fps: u32,
@@ -201,6 +204,9 @@ pub struct Job {
     // Pressed keys and speed over the video, same hud_N frames, works with any HUD mode
     #[serde(default)]
     keys: bool,
+    // whose moment it is, in the same frames
+    #[serde(default)]
+    nick: bool,
     #[serde(default)]
     stamp: String,
     #[serde(default)]
@@ -237,6 +243,9 @@ pub struct Job {
     merge: bool,
     #[serde(default)]
     keep_parts: bool,
+    // a light copy of every finished video next to it, see phone_copy
+    #[serde(default)]
+    phone: bool,
     // multi-demo montage: clips go as separate part_NN.mp4 files into this folder, no reel and no notification
     #[serde(default)]
     parts_dir: Option<String>,
@@ -279,6 +288,56 @@ fn blur_filter(mult: u32, short: bool) -> Option<String> {
     Some(format!("tmix=frames={n}:weights='{}'", w.join(" ")))
 }
 
+// How much a picture d frames away from the middle counts in an exposure of n: flat, soft at both ends
+fn exposure(d: f64, n: f64) -> f64 {
+    let (half, soft) = (n / 2.0, n * 0.2);
+    let d = d.abs();
+    if d >= half { 0.0 } else if d <= half - soft { 1.0 } else { 0.5 + 0.5 * (std::f64::consts::PI * (d - half + soft) / soft).cos() }
+}
+
+// Blur with a trail of a chosen length (60ths of a second), exposed like on the CS:GO tab. tmix looks only back, so
+// the picture is moved to the middle of its window, or a long trail would come later than the sound.
+// Every stretch of the recording is blended on its own: shots on both sides of a jump must not mix. After a jump the
+// game shows the old camera for almost two ticks, the last picture before the jump stands there instead. The same at
+// the start of a clip, where the first good picture stands.
+// Reads [from], writes [vb]
+fn long_blur(from: &str, len: f64, src_fps: u32, jumps: &[f64]) -> Option<String> {
+    let n = (len / 60.0 * src_fps as f64).round() as usize;
+    if n < 2 { return None; }
+    let mid = (n - 1) as f64 / 2.0;
+    let w: Vec<String> = (0..n).map(|i| format!("{:.2}", exposure(i as f64 - mid, n as f64))).collect();
+    let mix = format!("tmix=frames={n}:weights='{}'", w.join(" "));
+    let k = (n - 1) / 2;
+    // before, after: how many pictures stand still on both sides. All in one tpad, a second one adds nothing
+    let mix = |before: u64, after: u64| {
+        let start = if before > 0 { format!("start={before}:start_mode=clone:") } else { String::new() };
+        format!("setpts=PTS-STARTPTS,fps={src_fps},tpad={start}stop={}:stop_mode=clone,{mix},trim=start_frame={k},setpts=PTS-STARTPTS", k as u64 + after)
+    };
+    let mut at: Vec<u64> = jumps.iter().map(|t| (t * src_fps as f64).round() as u64).filter(|f| *f > 0).collect();
+    at.dedup();
+    let late = (2.0 / TICKRATE * src_fps as f64).ceil() as u64 + 1;
+    if at.is_empty() { return Some(format!("[{from}]trim=start_frame={late},{}[vb];", mix(late, 0))); }
+    let parts = at.len() + 1;
+    let mut g = format!("[{from}]split={parts}{};", (0..parts).map(|i| format!("[bs{i}]")).collect::<String>());
+    for i in 0..parts {
+        let a = if i == 0 { late } else { at[i - 1] + late };
+        let b = at.get(i).map_or(String::new(), |b| format!(":end_frame={b}"));
+        g += &format!("[bs{i}]trim=start_frame={a}{b},{}[bp{i}];", mix(if i == 0 { late } else { 0 }, if i + 1 < parts { late } else { 0 }));
+    }
+    Some(g + &(0..parts).map(|i| format!("[bp{i}]")).collect::<String>() + &format!("concat=n={parts}[vb];"))
+}
+
+// Seconds where the recording of a clip jumps: the end of the clip, every replay, the spawn reaction, every insert.
+// The last one is the end of all
+fn jumps(cl: &Clip) -> Vec<f64> {
+    let mut t = cl.end.saturating_sub(cl.start) as f64 / TICKRATE;
+    let mut out = vec![t];
+    let parts = replays(cl).iter().map(|(a, b, _)| b.saturating_sub(*a) as f64 / TICKRATE).chain([tail_secs(cl)])
+        .chain(cl.inserts.iter().map(|i| (i.to.saturating_sub(i.from) + i.from.min(INSERT_LEAD)) as f64 / TICKRATE)).collect::<Vec<_>>();
+    for p in parts { t += p; out.push(t); }
+    out
+}
+
 // Transition between clips in a reel, seconds (the track is shifted by it)
 const REEL_XFADE: f64 = 0.35;
 // "Potato": CS2 cheat cvars (they work in demos with sv_cheats 1). Lighting and shadows off, so walls
@@ -309,6 +368,47 @@ fn media_size(ff: &Path, path: &Path) -> Option<(u32, u32)> {
         let (a, b) = w.split_once('x')?;
         Some((a.parse().ok()?, b.parse().ok()?))
     })
+}
+
+/// Ends the name of a light copy
+pub const PHONE: &str = " (phone)";
+
+// 1080p for a good picture and 720p for a small one, by the short side. Phones want sides that divide well
+fn phone_size(w: u32, h: u32) -> (u32, u32) {
+    let short = w.min(h).max(1);
+    let k = if short >= 900 { 1080.0 } else { 720.0 } / short as f64;
+    let side = |x: u32| ((x as f64 * k / 8.0).round() as u32 * 8).max(8);
+    (side(w), side(h))
+}
+
+// A light copy for phones and messengers. The video itself has no limit on bits per second (it's 100 Mbit and more on some
+// GPUs) and up to 240 frames, phones stop in the middle of that. None: it didn't work out or the render was stopped
+fn phone_copy(ff: &Path, video: &Path, fps: u32, stop: &dyn Fn() -> bool, on_progress: &dyn Fn(f64)) -> Option<PathBuf> {
+    let (w, h) = media_size(ff, video)?;
+    let secs = media_duration(ff, video)?.max(0.1);
+    let (w, h) = phone_size(w, h);
+    let dst = video.with_file_name(format!("{}{PHONE}.mp4", video.file_stem()?.to_string_lossy()));
+    let mut cmd = Command::new(ff);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-nostats", "-progress", "pipe:1", "-y", "-i"]).arg(video)
+        .args(["-vf", &format!("{}scale={w}:{h}:flags=lanczos,setsar=1", if fps > 60 { "fps=60," } else { "" })])
+        // a CPU encoder: the same result on every computer, and it keeps to the limit
+        .args(["-c:v", "libx264", "-preset", "fast", "-profile:v", "high", "-level:v", "4.2", "-crf", "20", "-maxrate", "18M", "-bufsize", "24M", "-g", "120", "-pix_fmt", "yuv420p"])
+        .args(["-c:a", "copy", "-movflags", "+faststart"]).arg(&dst)
+        .stdout(std::process::Stdio::piped());
+    no_window(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
+    if let Some(out) = child.stdout.take() {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            if stop() { let _ = child.kill(); break; }
+            if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.trim().parse::<f64>().ok()) {
+                on_progress((us / 1e6 / secs).clamp(0.0, 1.0));
+            }
+        }
+    }
+    let ok = child.wait().is_ok_and(|s| s.success()) && fs::metadata(&dst).is_ok_and(|m| m.len() > 0);
+    if !ok { let _ = fs::remove_file(&dst); }
+    ok.then_some(dst)
 }
 
 // Ceiling of Pixel world sound: leaves AAC room for its overshoot
@@ -1152,7 +1252,16 @@ fn post_filter(j: &Job, cl: &Clip, has_audio: bool, rubberband: bool, hud: Optio
     }
     // raw footage can be faster than this render needs (rebuild without the game), so use the real window
     let src_mult = if j.src_fps > 0 { (j.src_fps / j.fps.max(1)).max(1) } else { rec_mult(j) };
-    if let Some(f) = blur_filter(src_mult, j.blur_short).filter(|_| j.blur) {
+    if let Some(len) = j.blur_len.filter(|_| j.blur) {
+        let src = if j.src_fps > 0 { j.src_fps } else { j.fps * src_mult };
+        let mut at = jumps(cl);
+        let end = at.pop().unwrap_or(0.0);
+        at.retain(|t| *t < end - 1e-6);
+        if let Some(f) = long_blur(cur, if j.blur_short { len / 2.0 } else { len }, src, &at) {
+            head += &f;
+            cur = "vb";
+        }
+    } else if let Some(f) = blur_filter(src_mult, j.blur_short).filter(|_| j.blur) {
         head += &format!("[{cur}]{f}[vb];");
         cur = "vb";
     }
@@ -1632,9 +1741,19 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
     (head, c, files)
 }
 
+// Copies of the demos made for the render (job.rs): skins.dem, or skins_<n>.dem when there are several
+fn remove_copies(work: &Path) {
+    for f in fs::read_dir(work).into_iter().flatten().flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        if name.starts_with("skins") && name.contains(".dem") {
+            let _ = fs::remove_file(f.path());
+        }
+    }
+}
+
 // How many ticks the replay runs after the victim dies (~0.75 s): you see them fall instead of a cut on the shot.
 // Clip length is computed with this REPLAY_TAIL too.
-const REPLAY_TAIL: u32 = 48;
+pub(crate) const REPLAY_TAIL: u32 = 48;
 // and how many before the kill it starts
 pub(crate) const REPLAY_LEAD: u32 = 77;
 
@@ -1881,12 +2000,8 @@ fn words_pre(j: &Job, ff: &Path, d: &Path, cl: &Clip, on: &dyn Fn(f64)) -> Optio
     let (clean, depth) = (stream_file(d, crate::mapwords::CLEAN)?, stream_file(d, crate::mapwords::DEPTH)?);
     let cam = fs::read_dir(d).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "cam"))?;
     let at = |tick: u32| (tick as f64 - cl.start as f64) / TICKRATE;
-    // where the recording jumps: the end of the clip, every replay, the spawn reaction, every insert
-    let main_to = cl.end.saturating_sub(cl.start) as f64 / TICKRATE;
-    let (mut t, mut edges) = (main_to, vec![main_to]);
-    let parts = replays(cl).iter().map(|(a, b, _)| b.saturating_sub(*a) as f64 / TICKRATE).chain([tail_secs(cl)])
-        .chain(cl.inserts.iter().map(|i| (i.to.saturating_sub(i.from) + i.from.min(INSERT_LEAD)) as f64 / TICKRATE)).collect::<Vec<_>>();
-    for p in parts { t += p; edges.push(t); }
+    let edges = jumps(cl);
+    let main_to = edges[0];
     let kills: Vec<f64> = cl.kill_ticks.iter().map(|&k| at(k)).filter(|&k| k >= 0.0).collect();
     let out = d.join("video_words.mp4");
     let video = d.join("video.mp4");
@@ -2104,7 +2219,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
     // render ran, so they couldn't be deleted right away
     if let Ok(dirs) = fs::read_dir(work.parent().unwrap_or(&work)) {
         for d in dirs.flatten().map(|e| e.path()).filter(|p| *p != work) {
-            let _ = fs::remove_file(d.join("skins.dem"));
+            remove_copies(&d);
             // sound of a render that didn't get to its end
             for n in 0.. { if fs::remove_file(d.join(format!("track_{n}.wav"))).is_err() { break; } }
             let _ = fs::remove_dir(&d);
@@ -2253,7 +2368,9 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
         // the final reel with transitions re-encodes everything and takes minutes: it gets its own share
         // of the bar, otherwise the bar sat at 100% the whole time
         let fin = if job.merge && total >= 2 && job.parts_dir.is_none() { 0.12 } else { 0.0 };
-        let emit = |rec: f64, enc: f64| { let _ = super::host::emit(&app, "render-progress", ((0.7 * rec + 0.3 * enc) * (1.0 - fin) * 100.0) as f32); };
+        // and so do the light copies
+        let light = if job.phone && job.parts_dir.is_none() { 0.08 } else { 0.0 };
+        let emit = |rec: f64, enc: f64| { let _ = super::host::emit(&app, "render-progress", ((0.7 * rec + 0.3 * enc) * (1.0 - fin - light) * 100.0) as f32); };
         let mut rec = 0.0;
         // a recording without video: which take folder and since when (see the check in the loop)
         let mut no_video: Option<(PathBuf, Instant)> = None;
@@ -2378,7 +2495,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                 let dst = if job.parts_dir.is_some() { dst } else { unique_name(dst, &mut names) };
                                 // Raw footage is deleted only after a successful merge, otherwise it stays so the recording isn't lost
                 let hud_dir = work.join(format!("hud_{i}"));
-                let hud = (job.hud == "match" || job.keys).then_some(hud_dir.as_path());
+                let hud = (job.hud == "match" || job.keys || job.nick).then_some(hud_dir.as_path());
                 let lyr_dir = work.join(format!("lyr_{i}"));
                 let done_before = handled.len() - 1;
                 let on_progress = |f: f64| emit(rec, (done_before as f64 + f) / total as f64);
@@ -2433,7 +2550,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
         let no_video_err = had_no_video.then(|| no_video_msg(&job, crate::rec::crash::encoder_error(&work)));
         crate::rec::crash::remove_fflogs(&work);
         // skinned demo copy (the game is closed, the file isn't locked anymore)
-        let _ = fs::remove_file(work.join("skins.dem"));
+        remove_copies(&work);
         // only removed if empty (remove_dir doesn't touch non-empty folders)
         let _ = fs::remove_dir(&work);
         let _ = fs::remove_dir(out.join(".clipforge_tmp"));
@@ -2532,7 +2649,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
             let parts: Vec<PathBuf> = done_clips.iter().map(|c| PathBuf::from(&c.path)).collect();
             let reel = out.join(format!("{prefix} reel {} clips.mp4", parts.len()));
             // with a transition; if that fails (say, the GPU refused to encode) a plain merge
-            let reel_progress = |f: f64| { let _ = super::host::emit(&app, "render-progress", (((1.0 - fin) + fin * f) * 100.0) as f32); };
+            let reel_progress = |f: f64| { let _ = super::host::emit(&app, "render-progress", (((1.0 - fin - light) + fin * f) * 100.0) as f32); };
             let made_reel = reel_with_transitions(&ff, &parts, &reel, job.gpu_encoder.as_deref(), job.crf, job.edit_fx, job.pixel.sounds, &reel_progress)
                 || reel_with_transitions(&ff, &parts, &reel, None, job.crf, job.edit_fx, job.pixel.sounds, &reel_progress)
                 || concat_clips(&ff, &parts, &reel, &cache.join("reel.ffconcat"));
@@ -2567,11 +2684,29 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
             silent |= !add_track(&ff, file, wav, at, *n == *all);
         }
         for (wav, _) in &placed.videos { let _ = fs::remove_file(wav); }
+        // the videos are complete by now: a copy that fails or is stopped takes nothing away
+        let mut no_copy = false;
+        if light > 0.0 {
+            let videos: Vec<PathBuf> = done_clips.iter().map(|c| PathBuf::from(&c.path)).collect();
+            for (k, v) in videos.iter().enumerate() {
+                let progress = |f: f64| { let _ = super::host::emit(&app, "render-progress", ((1.0 - light + light * (k as f64 + f) / videos.len() as f64) * 100.0) as f32); };
+                let stop = || CANCEL.load(Ordering::SeqCst);
+                match phone_copy(&ff, v, job.fps, &stop, &progress) {
+                    Some(p) => done_clips.push(crate::rec::toast::ToastClip {
+                        name: p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+                        path: p.to_string_lossy().to_string(),
+                    }),
+                    None if stop() => break,
+                    None => no_copy = true,
+                }
+            }
+        }
         let _ = fs::remove_dir(&work);
         let _ = fs::remove_dir(out.join(".clipforge_tmp"));
         let _ = super::host::emit(&app, "render-progress", 100.0_f32);
         let _ = super::host::emit(&app, "render-done", out.to_string_lossy().to_string());
         if silent { let _ = super::host::emit(&app, "render-warning", t!("The video is ready, but the track couldn't be put into it").to_string()); }
+        if no_copy { let _ = super::host::emit(&app, "render-warning", t!("The video is ready, but the light copy for the phone couldn't be made").to_string()); }
         // after render-done: it doesn't clear the error by itself, so the warning stays visible
         if let Some(msg) = &crash_msg { let _ = super::host::emit(&app, "render-warning", msg.clone()); }
         // the game window didn't outgrow the screen: clips are built, but without the resolution headroom
@@ -2592,6 +2727,89 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
     Ok(())
 }
 
+
+#[cfg(test)]
+mod phone_tests {
+    use super::*;
+
+    #[test]
+    fn sizes_for_phones() {
+        let of = |w, h| phone_size(w, h);
+        assert_eq!([of(1706, 960), of(1920, 1080), of(3840, 2160), of(1080, 1920), of(1080, 1080)], [(1920, 1080), (1920, 1080), (1920, 1080), (1080, 1920), (1080, 1080)]);
+        assert_eq!([of(1280, 720), of(720, 1280), of(960, 720), of(1280, 960)], [(1280, 720), (720, 1280), (960, 720), (1440, 1080)]);
+    }
+
+    /// The whole way of a render without the game: two recordings made here become a reel with its copy
+    #[test]
+    fn a_render_ends_with_the_light_copy() {
+        use crate::rec::host::Ev;
+        let Some(ff) = crate::ffmpeg::find("") else { return };
+        let dir = std::env::temp_dir().join(format!("fraglight_reel_{}", std::process::id()));
+        let last = dir.join(LAST_DIR);
+        for i in 0..2 {
+            let take = last.join(format!("take{i:04}"));
+            fs::create_dir_all(&take).unwrap();
+            let ok = Command::new(&ff).args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1280x960:r=120:d=2", "-f", "lavfi", "-i", "sine=d=2:r=48000",
+                "-map", "0:v", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]).arg(take.join("video.mp4")).args(["-map", "1:a"]).arg(take.join("audio.wav")).status().unwrap();
+            assert!(ok.success());
+        }
+        // only looked for, a render without the game never loads it
+        fs::write(dir.join("AfxHookSource2.dll"), "").unwrap();
+        let demo = "x.dem".to_string();
+        let meta = LastRender { clips: vec![(1000, 1128), (3000, 3128)], width: 1280, height: 960, rec_fps: 120, takes: 2, demos: vec![demo.clone(), demo.clone()], moments: 2 };
+        fs::write(last.join("meta.json"), serde_json::to_string(&meta).unwrap()).unwrap();
+        let clip = |s: u32| serde_json::json!({ "accountId": 1, "name": "a", "round": 3, "start": s, "end": s + 128, "slot": 2 });
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "demo": demo, "hlae": dir.join("HLAE.exe"), "cs2": "C:/g/game/bin/win64/cs2.exe", "out": dir, "fps": 120, "blur": false, "fov": 90,
+            "width": 1280, "height": 960, "crf": 18, "vmFov": 68.0, "vmX": 2.5, "vmY": 0.0, "vmZ": -1.5, "stretch": true, "stamp": "2026-12-31_09-16-14",
+            "voiceIndices": 0, "voiceIndicesHigh": 0, "reuseLast": true, "merge": true, "phone": true, "clips": [clip(1000), clip(3000)],
+        })).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink: crate::rec::host::Sink = std::sync::Arc::new(move |e| drop(tx.send(e)));
+        start_render(sink, job).unwrap();
+        let (mut at, mut toast) = (0.0f32, None);
+        while toast.is_none() {
+            match rx.recv_timeout(Duration::from_secs(60)).expect("the render went silent") {
+                Ev::Progress(p) => { assert!(p >= at - 0.01, "back from {at} to {p}"); at = p; }
+                Ev::Toast(t) => toast = Some(t),
+                Ev::Error(e) | Ev::Warning(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+        let made: Vec<String> = toast.unwrap().clips.iter().map(|c| c.name.clone()).collect();
+        assert_eq!(made, ["2026-12-31 09-16-14 reel 2 clips.mp4", "2026-12-31 09-16-14 reel 2 clips (phone).mp4"]);
+        assert_eq!(at, 100.0);
+        let len = |n: &String| media_duration(&ff, &dir.join(n)).unwrap();
+        assert!((len(&made[0]) - len(&made[1])).abs() < 0.05);
+        assert_eq!(media_size(&ff, &dir.join(&made[1])).unwrap().1, 1080);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_light_copy_is_made_next_to_the_video() {
+        let Some(ff) = crate::ffmpeg::find("") else { return };
+        let dir = std::env::temp_dir().join(format!("fraglight_phone_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("2026-12-31 09-16-14 reel 2 clips.mp4");
+        let made = Command::new(&ff).args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1706x960:r=120:d=2", "-f", "lavfi", "-i", "sine=d=2",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac"]).arg(&video).status().unwrap();
+        assert!(made.success());
+        let seen = std::cell::Cell::new(0.0);
+        let copy = phone_copy(&ff, &video, 120, &|| false, &|f| seen.set(f)).unwrap();
+        assert_eq!(copy.file_name().unwrap(), "2026-12-31 09-16-14 reel 2 clips (phone).mp4");
+        assert_eq!(media_size(&ff, &copy), Some((1920, 1080)));
+        assert!((media_duration(&ff, &copy).unwrap() - media_duration(&ff, &video).unwrap()).abs() < 0.05);
+        let info = Command::new(&ff).arg("-i").arg(&copy).output().unwrap();
+        let info = String::from_utf8_lossy(&info.stderr).to_string();
+        assert!(info.contains("60 fps") && info.contains("Audio: aac"), "{info}");
+        assert!(seen.get() > 0.9);
+        // stopped: no half of a file is left, the video stays
+        fs::remove_file(&copy).unwrap();
+        assert!(phone_copy(&ff, &video, 120, &|| true, &|_| {}).is_none());
+        assert!(!copy.exists() && video.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
 
 #[cfg(test)]
 mod replay_voice_tests {
@@ -2828,6 +3046,54 @@ mod replay_voice_tests {
         // downscale to the final size first, then blur on the smaller frame
         assert!(g.starts_with("[0:v]scale=1280:960:flags=lanczos,hqdn3d"));
         assert!(g.contains("[vu]tmix=frames=3[vb]"));
+    }
+
+    #[test]
+    fn a_long_trail_stops_at_the_jumps_of_the_recording() {
+        let mut j = job(false);
+        (j.blur, j.blur_len, j.blur_samples) = (true, Some(2.5), 12);
+        // 12 recorded frames in a 60th of a second: 30 in the trail. The clip is 1000 ticks long, a replay follows
+        let g = post_filter(&j, &j.clips[0], true, false, None, false);
+        assert_eq!((g.matches("tmix=frames=30:").count(), g.matches("concat=n=2[vb]").count()), (2, 1), "{g}");
+        assert!(g.contains("[bs0]trim=start_frame=24:end_frame=11250,") && g.contains("[bs1]trim=start_frame=11274,"), "{g}");
+        j.blur_short = true;
+        assert!(post_filter(&j, &j.clips[0], true, false, None, false).contains("tmix=frames=15:"));
+        j.clips[0].cine = None;
+        let g = post_filter(&j, &j.clips[0], true, false, None, false);
+        assert!(!g.contains("concat") && g.contains("tpad=start=24:start_mode=clone:stop=7:"), "{g}");
+        // as strong at any frame rate of the video
+        (j.blur_short, j.fps, j.blur_samples) = (false, 120, 6);
+        assert!(post_filter(&j, &j.clips[0], true, false, None, false).contains("tmix=frames=30:"));
+        j.blur = false;
+        assert!(!post_filter(&j, &j.clips[0], true, false, None, false).contains("tmix"));
+    }
+
+    // a wrong picture at the start, a flash in frame 60 of black pictures, then white from frame 120 on: where the light goes
+    #[test]
+    fn the_trail_is_around_its_moment() {
+        let ff = crate::ffmpeg::find("").unwrap_or_else(|| "ffmpeg".into());
+        if Command::new(&ff).arg("-version").output().is_err() { return; }
+        let run = |jumps: &[f64]| -> Vec<u8> {
+            let g = long_blur("0:v", 2.5, 360, jumps).unwrap();
+            let src = "color=black:s=16x16:r=360:d=0.5,format=gray,geq=lum='if(lt(N,6)+eq(N,60)+gte(N,120),255,0)'";
+            let mut cmd = Command::new(&ff);
+            cmd.args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", src, "-filter_complex", &format!("{g}[vb]fps=360[v]"), "-map", "[v]", "-pix_fmt", "gray", "-f", "rawvideo", "-"]);
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            out.stdout.chunks_exact(256).map(|f| f[100]).collect()
+        };
+        let v = run(&[]);
+        assert_eq!(v.len(), 180);
+        let lit: Vec<usize> = (0..100).filter(|&i| v[i] > 0).collect();
+        assert_eq!((lit[0], lit[lit.len() - 1]), (53, 67), "{v:?}");
+        // white comes softly around frame 120, and at once where the recording jumps there
+        assert!(v[115] > 20 && (100..155).contains(&v[120]) && v[126] < 255, "{v:?}");
+        // the game is late with the new camera by up to 12 frames
+        for late in [0.0, 5.0, 11.0] {
+            let v = run(&[(120.0 - late) / 360.0]);
+            assert_eq!((v.len(), v[119], v[134], v[179]), (180, 0, 255, 255), "{v:?}");
+            assert!(v[90..].iter().all(|x| [0, 255].contains(x)), "{v:?}");
+        }
     }
 
     #[test]

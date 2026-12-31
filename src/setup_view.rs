@@ -420,10 +420,12 @@ impl App {
                         clip.fps = 60;
                         clip.blur = false;
                         clip.cut_gaps = false;
+                        clip.phone = false;
                         clip.merge = clipforge_core::clip::Merge { on: false, keep: false };
                         let p = &self.settings.paths;
                         let inp = Input {
                             sources: vec![src],
+                            order: vec![],
                             clip,
                             hlae: p.hlae.clone(),
                             cs2: p.cs2.clone(),

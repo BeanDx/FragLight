@@ -17,10 +17,12 @@ mod equal;
 mod gallery_view;
 mod history_view;
 mod home;
+mod hud_view;
 mod lobby;
 mod settings_view;
 mod setup_view;
 mod update_view;
+mod reorder;
 mod reveal;
 mod glide;
 mod shift;
@@ -199,6 +201,7 @@ pub enum Msg {
     ToastPoll,
     Sample(Instant),
     Focus(bool),
+    Resized(Size),
     Tab(usize),
     Hover(H, bool),
     Drag,
@@ -284,6 +287,8 @@ struct App {
     now: Instant,
     shown: Instant,
     focused: bool,
+    /// the last size of the window that is good for work
+    window: Size,
     tab: usize,
     ink_y: Tween,
     hover: HashMap<H, Tween>,
@@ -348,6 +353,7 @@ impl App {
             now,
             shown: now,
             focused: true,
+            window: WINDOW,
             tab,
             ink_y: Tween::new(tab_y(tab), 0.32, anim::INK),
             hover: HashMap::new(),
@@ -739,6 +745,11 @@ impl App {
                 self.hover.entry(h).or_insert_with(|| Tween::new(0.0, dur, anim::EASE)).go(if on { 1.0 } else { 0.0 }, self.now);
             }
             Msg::Drag => return window::latest().and_then(window::drag),
+            Msg::Resized(s) => {
+                if let Some(back) = kept_size(&mut self.window, s) {
+                    return window::latest().and_then(move |id| window::resize(id, back));
+                }
+            }
             Msg::Min => return window::latest().and_then(|id| window::minimize(id, true)),
             Msg::Max => return window::latest().and_then(window::toggle_maximize),
             Msg::Close => return iced::exit(),
@@ -757,6 +768,7 @@ impl App {
                 {
                     Some(Msg::Space)
                 }
+                iced::Event::Window(window::Event::Resized(s)) => Some(Msg::Resized(s)),
                 iced::Event::Window(window::Event::Focused) => Some(Msg::Focus(true)),
                 iced::Event::Window(window::Event::Unfocused) => Some(Msg::Focus(false)),
                 // demos can be dropped into the window from any tab, they go to the archive
@@ -1457,6 +1469,28 @@ pub(crate) fn cpu_render() -> bool {
     static CPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CPU.get_or_init(|| std::env::var("ICED_BACKEND").is_ok_and(|v| v == "tiny-skia"))
 }
+const WINDOW: Size = Size::new(1440.0, 900.0);
+
+/// The size to give back to the window. When a game changes the resolution and the scale of the screen while the window is
+/// minimized, winit takes the tiny size of a minimized window for the real one and leaves the window like that
+fn kept_size(last: &mut Size, now: Size) -> Option<Size> {
+    // a minimized window has none
+    if now.width < 1.0 || now.height < 1.0 {
+        return None;
+    }
+    if now.width < 400.0 || now.height < 250.0 {
+        return Some(*last);
+    }
+    *last = now;
+    None
+}
+
+/// Round upper corners of a picture. The image shader of iced 0.14 takes the corners mirrored (left and right, top and
+/// bottom), hence the lower ones here
+pub(crate) fn round_top(r: f32) -> iced::border::Radius {
+    iced::border::bottom(r)
+}
+
 pub(crate) fn sh(s: Shadow) -> Shadow {
     if cpu_render() { Shadow::default() } else { s }
 }
@@ -1574,11 +1608,26 @@ fn main() -> iced::Result {
         // icon for the taskbar and Alt+Tab (the exe itself gets it from build.rs)
         .window(window::Settings { icon: window::icon::from_file_data(include_bytes!("../assets/icon.png"), None).ok(), ..Default::default() })
         .decorations(false)
-        .window_size(Size::new(1440.0, 900.0))
+        .window_size(WINDOW)
         .centered()
         .antialiasing(true);
     for f in FONTS {
         app = app.font(f);
     }
     app.run()
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn a_squeezed_window_gets_its_size_back() {
+        let mut last = WINDOW;
+        let mut now = |w, h| kept_size(&mut last, Size::new(w, h));
+        assert_eq!(now(1186.0, 896.0), None);
+        assert_eq!(now(0.0, 0.0), None);
+        assert_eq!(now(80.0, 14.0), Some(Size::new(1186.0, 896.0)));
+        assert_eq!(now(1186.0, 896.0), None);
+    }
 }

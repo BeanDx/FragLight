@@ -26,9 +26,26 @@ const COUNT: [usize; STYLES.len()] = [71, 71, 50, 56, 51, 58];
 
 const PIC: Size = Size::new(400.0, 224.0);
 const PAD: f32 = 8.0;
-const PANEL: Size = Size::new(PIC.width + 2.0 * PAD, PIC.height + 2.0 * PAD + 54.0);
 /// Distance to the button
 const GAP: f32 = 10.0;
+/// Distance to the edges of the window
+const EDGE: f32 = 8.0;
+
+/// Where the preview goes and how big it is: over the button, under it if there is no room, and smaller where neither
+/// side has enough of it. `at`: middle of the top edge of the button, `words`: height of what is under the picture
+fn place(at: Point, height: f32, size: Size, words: f32, window: Size) -> Rectangle {
+    let rest = 2.0 * PAD + words;
+    let (above, below) = (at.y - GAP - EDGE, window.height - at.y - height - GAP - EDGE);
+    let full = size.height + rest;
+    let over = above >= full || (below < full && above >= below);
+    let room = if over { above } else { below };
+    // a picture smaller than this is of no use: then it covers a part of the button
+    let k = ((room - rest) / size.height).max(0.45).min((window.height - 2.0 * EDGE - rest) / size.height).min((window.width - 2.0 * EDGE - 2.0 * PAD) / size.width).clamp(0.1, 1.0);
+    let panel = Size::new((size.width * k).round() + 2.0 * PAD, (size.height * k).round() + rest);
+    let fit = |v: f32, len: f32, all: f32| v.min(all - len - EDGE).max(EDGE);
+    let y = if over { at.y - GAP - panel.height } else { at.y + height + GAP };
+    Rectangle::new(Point::new(fit(at.x - panel.width / 2.0, panel.width, window.width).round(), fit(y, panel.height, window.height)), panel)
+}
 
 #[derive(Debug, Clone)]
 pub enum PeekMsg {
@@ -122,7 +139,7 @@ impl App {
 
     /// The buttons with the preview over them. `names`: name and one line about every button
     pub(crate) fn peek<'a>(&self, buttons: impl Into<Element<'a, Msg>>, names: Vec<(&'static str, &'static str)>) -> Element<'a, Msg> {
-        Element::new(Peeking { buttons: buttons.into(), names, shot: self.cg.peek.shot.clone() })
+        Element::new(Peeking { buttons: buttons.into(), names, shots: Shots::Moving(self.cg.peek.shot.clone()) })
     }
 
     /// What the card of a switch shows: its transition in motion while the mouse is on it
@@ -138,10 +155,22 @@ impl App {
     }
 }
 
+/// The same preview with a still picture for every button
+pub(crate) fn stills<'a>(buttons: impl Into<Element<'a, Msg>>, names: Vec<(&'static str, &'static str)>, pics: Vec<Handle>, size: Size) -> Element<'a, Msg> {
+    Element::new(Peeking { buttons: buttons.into(), names, shots: Shots::Still(pics, size) })
+}
+
+enum Shots {
+    /// the frame of the transitions that is on screen now
+    Moving(Option<(usize, Handle)>),
+    /// a picture for every button, and the size to show it in
+    Still(Vec<Handle>, Size),
+}
+
 struct Peeking<'a> {
     buttons: Element<'a, Msg>,
     names: Vec<(&'static str, &'static str)>,
-    shot: Option<(usize, Handle)>,
+    shots: Shots,
 }
 
 /// Where the preview is; it moves on its own, so a quick mouse never makes it jump
@@ -214,7 +243,9 @@ impl Widget<Msg, Theme, Renderer> for Peeking<'_> {
         if over != s.over && !between {
             s.over = over;
             s.last = over.unwrap_or(s.last);
-            shell.publish(Msg::Peek(PeekMsg::Over(over)));
+            if matches!(self.shots, Shots::Moving(_)) {
+                shell.publish(Msg::Peek(PeekMsg::Over(over)));
+            }
             shell.request_redraw();
         }
         if let Event::Window(window::Event::RedrawRequested(now)) = event
@@ -232,19 +263,26 @@ impl Widget<Msg, Theme, Renderer> for Peeking<'_> {
     }
     fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'b>, _: &Renderer, _: &Rectangle, translation: Vector) -> Option<overlay::Element<'b, Msg, Theme, Renderer>> {
         let s = tree.state.downcast_ref::<State>();
-        let (k, pic) = self.shot.as_ref()?;
         if s.alpha <= 0.0 {
             return None;
         }
+        let (pic, size, part) = match &self.shots {
+            Shots::Moving(shot) => {
+                let (k, pic) = shot.as_ref()?;
+                let (first, n) = frames(s.last);
+                // while the first picture of the next style is unpacked the one of the last is still there
+                (pic, PIC, Some((*k >= first && *k < first + n).then(|| (k - first + 1) as f32 / n as f32).unwrap_or(0.0)))
+            }
+            Shots::Still(pics, size) => (pics.get(s.last)?, *size, None),
+        };
         let height = layout.children().nth(s.last).map_or(0.0, |b| b.bounds().height);
-        let (first, n) = frames(s.last);
         Some(overlay::Element::new(Box::new(Panel {
             at: layout.position() + translation + (s.at - Point::ORIGIN),
             height,
             alpha: s.alpha,
             name: *self.names.get(s.last)?,
-            // while the first picture of the next style is unpacked the one of the last is still there
-            part: (*k >= first && *k < first + n).then(|| (k - first + 1) as f32 / n as f32).unwrap_or(0.0),
+            part,
+            size,
             pic: pic.clone(),
         })))
     }
@@ -256,19 +294,25 @@ struct Panel {
     height: f32,
     alpha: f32,
     name: (&'static str, &'static str),
-    /// how far the preview has run, 0..1
-    part: f32,
+    /// how far the preview has run, 0..1. None: it's a still picture
+    part: Option<f32>,
+    /// of the picture
+    size: Size,
     pic: Handle,
+}
+
+impl Panel {
+    fn words(&self) -> f32 {
+        if self.part.is_some() { 54.0 } else { 46.0 }
+    }
 }
 
 impl overlay::Overlay<Msg, Theme, Renderer> for Panel {
     fn layout(&mut self, _: &Renderer, window: Size) -> layout::Node {
+        let b = place(self.at, self.height, self.size, self.words(), window);
+        // it opens with a small move away from the button
         let slide = (1.0 - self.alpha) * 10.0;
-        let x = (self.at.x - PANEL.width / 2.0).min(window.width - PANEL.width - 8.0).max(8.0);
-        let above = self.at.y - PANEL.height - GAP;
-        // no room over the button: under it
-        let y = if above >= 8.0 { above + slide } else { self.at.y + self.height + GAP - slide };
-        layout::Node::new(PANEL).move_to(Point::new(x.round(), y))
+        layout::Node::new(b.size()).move_to(Point::new(b.x, if b.y < self.at.y { b.y + slide } else { b.y - slide }))
     }
 
     fn draw(&self, r: &mut Renderer, _: &Theme, _: &renderer::Style, layout: Layout<'_>, _: mouse::Cursor) {
@@ -283,12 +327,12 @@ impl overlay::Overlay<Msg, Theme, Renderer> for Panel {
             },
             Background::Color(fade(col(0x131318), a)),
         );
-        let pic = Rectangle::new(b.position() + Vector::new(PAD, PAD), PIC);
+        let pic = Rectangle::new(b.position() + Vector::new(PAD, PAD), Size::new(b.width - 2.0 * PAD, b.height - 2.0 * PAD - self.words()));
         let mut image = Image::new(self.pic.clone()).opacity(a);
         image.border_radius = 8.0.into();
         r.draw_image(image, pic, pic);
-        let y = pic.y + pic.height + 7.0;
-        for (width, color) in [(PIC.width, fade(col(LINE_HI), 0.6 * a)), (PIC.width * self.part, ca(ACC, a))] {
+        let y = pic.y + pic.height + if self.part.is_some() { 7.0 } else { -1.0 };
+        for (width, color) in self.part.map(|p| [(pic.width, fade(col(LINE_HI), 0.6 * a)), (pic.width * p, ca(ACC, a))]).into_iter().flatten() {
             if width >= 1.0 {
                 let bounds = Rectangle::new(Point::new(pic.x, y), Size::new(width, 2.0));
                 r.fill_quad(Quad { bounds, border: Border { radius: 1.0.into(), ..Border::default() }, ..Quad::default() }, Background::Color(color));
@@ -297,7 +341,7 @@ impl overlay::Overlay<Msg, Theme, Renderer> for Panel {
         for (s, size, font, color, dy) in [(self.name.0, 14.0, UI_M, Color::WHITE, 9.0), (self.name.1, 12.0, UI, col(DIM), 29.0)] {
             let t = text::Text {
                 content: s.to_string(),
-                bounds: Size::new(PIC.width, 18.0),
+                bounds: Size::new(pic.width, 18.0),
                 size: Pixels(size),
                 line_height: text::LineHeight::default(),
                 font,
@@ -326,6 +370,32 @@ mod tests {
             assert_eq!(size(decode(frames(i).0).unwrap()), (PIC.width as u32, PIC.height as u32));
         }
         assert!(decode(FRAMES.len()).is_none());
+    }
+
+    #[test]
+    fn preview_is_always_whole_in_the_window() {
+        let words = 46.0;
+        for window in [Size::new(1440.0, 900.0), Size::new(1920.0, 1040.0), Size::new(1100.0, 700.0), Size::new(900.0, 600.0)] {
+            for size in [Size::new(720.0, 405.0), PIC] {
+                for height in [36.0, 264.0] {
+                    // the page is scrolled: a part of the button may be out of the window
+                    for y in (-200..window.height as i32 + 100).step_by(7) {
+                        for x in [40.0, 450.0, window.width - 40.0] {
+                            let at = Point::new(x, y as f32);
+                            let b = place(at, height, size, words, window);
+                            let all = Rectangle::with_size(window);
+                            assert!(b.is_within(&all), "{window:?} {at:?}: {b:?}");
+                            let pic = Size::new(b.width - 2.0 * PAD, b.height - 2.0 * PAD - words);
+                            assert!((pic.width / pic.height - size.width / size.height).abs() < 0.02, "{pic:?}");
+                            assert!(pic.width <= size.width && pic.width >= size.width * 0.44, "{pic:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // the cards of the HUD in the middle of the window: the picture is smaller, but doesn't cover them
+        let b = place(Point::new(450.0, 349.0), 264.0, Size::new(720.0, 405.0), words, Size::new(1440.0, 898.0));
+        assert!(b.y + b.height <= 349.0 && b.width > 450.0, "{b:?}");
     }
 
     #[test]

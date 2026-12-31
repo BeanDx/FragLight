@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQueryEx};
 use windows_sys::Win32::System::Threading::{
-    GetProcessIoCounters, GetProcessTimes, IO_COUNTERS, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    GetProcessIoCounters, GetProcessTimes, IO_COUNTERS, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, FindWindowW, GetClassNameW, GetWindowThreadProcessId, IsHungAppWindow, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXT,
@@ -21,6 +22,32 @@ use super::super::screen::Screen;
 use super::super::{Shot, out_size, stopped};
 
 const PORT: u16 = 2122;
+
+/// Addresses of a 32-bit program, and how much of them has to be free before a pass, bytes. The game keeps a part of what
+/// every pass loads and ends with an error when nothing is left: seen on the 23rd pass of a clip with 19 parts
+const ADDRESSES: u64 = 1 << 32;
+const ROOM: u64 = 256 << 20;
+/// A game that is full sooner than this would be full again just as soon: starting it again would not help
+const YOUNG: Duration = Duration::from_secs(180);
+
+/// Whether the game should start again before the next pass
+fn tired(free: u64, age: Duration) -> bool {
+    free < ROOM && age > YOUNG
+}
+
+/// Free addresses of a 32-bit program. None: Windows doesn't tell
+fn free_addresses(process: HANDLE) -> Option<u64> {
+    let (mut at, mut free) = (0u64, 0u64);
+    while at < ADDRESSES {
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQueryEx(process, at as *const _, &mut m, std::mem::size_of_val(&m)) } == 0 { break; }
+        let size = (m.RegionSize as u64).min(ADDRESSES - at);
+        if size == 0 { break; }
+        if m.State == MEM_FREE { free += size; }
+        at += size;
+    }
+    (at > 0).then_some(free)
+}
 
 /// Client settings of a recording. Half the volume because the game's own mix clips at full; without
 /// engine_no_focus_sleep 0 a window in the background sleeps 50 ms a frame
@@ -126,6 +153,7 @@ pub struct Game {
     pid: u32,
     process: HANDLE,
     log: PathBuf,
+    since: Instant,
     /// open as long as the game
     _screen: Screen,
 }
@@ -219,9 +247,9 @@ impl Game {
             if Instant::now() > end { let _ = restore(false); return Err(t!("CS:GO did not start").into()); }
             pause(250);
         };
-        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_INFORMATION, 0, pid) };
         screen.game(pid);
-        let g = Game { pid, process, log, _screen: screen };
+        let g = Game { pid, process, log, since: Instant::now(), _screen: screen };
         match g.prepare(s, pos) {
             Ok(()) => Ok(g),
             Err(e) => { g.quit(matches!(e, Fail::Hung(_))); Err(e) }
@@ -279,6 +307,13 @@ impl Game {
             let _ = f.seek(SeekFrom::Start(pos)).and_then(|_| f.read_to_end(&mut b));
         }
         String::from_utf8_lossy(&b).into_owned()
+    }
+
+    /// The game is about to run out of addresses
+    pub fn full(&self) -> bool {
+        let Some(free) = free_addresses(self.process) else { return false };
+        log::info!("CS:GO has {} MB of addresses left", free >> 20);
+        tired(free, self.since.elapsed())
     }
 
     fn alive(&self) -> bool {
@@ -371,6 +406,18 @@ mod tests {
         unsafe { PostMessageW(FindWindowW(std::ptr::null(), wide("Engine Error Test").as_ptr()), WM_CLOSE, 0, 0); }
         shown.join().unwrap();
         assert_eq!(text.as_deref(), Some("ED_Alloc: no free edicts"));
+    }
+
+    #[test]
+    fn a_full_game_starts_again() {
+        let (old, new) = (Duration::from_secs(600), Duration::from_secs(60));
+        assert!(tired(130 << 20, old));
+        assert!(!tired(420 << 20, old));
+        // it would be as full right after the start
+        assert!(!tired(130 << 20, new));
+        // a 64-bit program like this one has nearly all of them left
+        let own = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
+        assert!(free_addresses(own).is_some_and(|f| f > ROOM && f <= ADDRESSES));
     }
 
     #[test]

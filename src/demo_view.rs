@@ -8,7 +8,7 @@ use clipforge_core::demo::{self, Clip, INFO_V, Parsed};
 use iced::widget::{Space, column, container, mouse_area, row, space, text};
 use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Task, Vector, mouse};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 const SCALE_H: f32 = 110.0;
@@ -31,8 +31,9 @@ const HV_SWAP: u32 = 5;
 const HV_BROWSE: u32 = 6;
 const HV_CLOSE: u32 = 7;
 const HV_MORE: u32 = 8;
-const HV_3D: u32 = 4000; // + round
+const HV_3D: u32 = 7000; // + round
 const HV_ARCHIVE: u32 = 9;
+const HV_REEL_ORDER: u32 = 14;
 const HV_REEL_ADD: u32 = 11;
 const HV_REEL_CLEAR: u32 = 12;
 const HV_REEL_FILE: u32 = 13;
@@ -70,6 +71,10 @@ pub enum DMsg {
     ReelRemove(String),
     /// remove all other demos from the reel
     ReelClear,
+    /// a moment of this demo was dragged from one place of the reel to another
+    Move(String, usize, usize),
+    /// all moments go in the order of the match again
+    ByMatch,
 }
 
 pub struct DemoUi {
@@ -84,7 +89,12 @@ pub struct DemoUi {
     pub info: Option<Value>,
     info_busy: bool,
     pub player: Option<String>,
-    picked: BTreeSet<u32>,
+    /// picked rounds of every player of the open demo: choosing another player keeps them
+    picked: BTreeMap<String, BTreeSet<u32>>,
+    /// the player whose moments were picked by themselves and weren't touched since
+    auto: Option<String>,
+    /// the user's own order of the picked moments (player, round); empty: the order of the match
+    order: Vec<(String, u32)>,
     filter: [bool; 4],
     by_score: bool,
     chooser: bool,
@@ -111,7 +121,9 @@ impl Default for DemoUi {
             info: None,
             info_busy: false,
             player: None,
-            picked: BTreeSet::new(),
+            picked: BTreeMap::new(),
+            auto: None,
+            order: vec![],
             filter: [true; 4],
             by_score: clipforge_core::settings::legacy("cf-moment-sort").is_none_or(|s| s != "round"),
             chooser: false,
@@ -173,9 +185,19 @@ fn file_name(p: &str) -> &str {
 
 impl DemoUi {
     /// How many moments go to the render: picked in the open demo plus the other demos of the reel
+    /// How many different players the picked moments belong to
+    pub fn players_picked(&self) -> usize {
+        let (mine, others) = (self.mine(), self.others());
+        mine.iter().map(|c| c.steamid.as_str()).chain(others.iter().map(|e| e.clip.steamid.as_str())).collect::<BTreeSet<_>>().len()
+    }
+
+    /// Seconds of the video, about
+    pub fn picked_secs(&self, cs: &clipforge_core::clip::ClipSettings) -> f64 {
+        self.mine().into_iter().chain(self.others().iter().map(|e| &e.clip)).map(|c| clipforge_core::job::seconds(c, cs)).sum()
+    }
+
     pub fn picked_len(&self) -> usize {
-        let mine = if self.parsed.is_some() && self.opening.is_none() { self.picked.len() } else { 0 };
-        mine + self.others().len()
+        self.mine().len() + self.others().len()
     }
 
     fn current_path(&self) -> Option<&str> {
@@ -188,36 +210,98 @@ impl DemoUi {
         self.reel.iter().filter(|e| Some(e.demo.to_lowercase()) != cur).cloned().collect()
     }
 
-    /// For the render: the parsed demo, the player and the picked rounds
-    pub fn render_target(&self) -> Option<(clipforge_core::demo::Parsed, String, BTreeSet<u32>)> {
-        if self.opening.is_some() || self.picked.is_empty() {
-            return None;
-        }
-        Some((self.parsed.as_ref()?.clone(), self.player.clone()?, self.picked.clone()))
+    /// For the render and the skins: the open demo and everyone whose moments are picked in it
+    pub fn targets(&self) -> Option<(&Parsed, Vec<(&demo::Player, &BTreeSet<u32>)>)> {
+        let p = self.parsed.as_ref().filter(|_| self.opening.is_none())?;
+        let with = p.players.iter().filter(|x| self.picked_of(&x.id) > 0).filter_map(|x| Some((x, self.picked.get(&x.id)?))).collect();
+        Some((p, with))
     }
 
-    /// Picked moments of the open demo, by round
+    /// Picked moments of the open demo, all its players, in the order of the video
     fn mine(&self) -> Vec<&Clip> {
-        if self.opening.is_some() {
-            return vec![];
-        }
-        let mut v: Vec<&Clip> = self.my_clips().into_iter().filter(|c| self.picked.contains(&c.round)).collect();
-        v.sort_by_key(|c| c.round);
+        let Some(p) = self.parsed.as_ref().filter(|_| self.opening.is_none()) else { return vec![] };
+        let mut v: Vec<&Clip> = p.clips.iter().filter(|c| self.picked.get(&c.steamid).is_some_and(|r| r.contains(&c.round))).collect();
+        v.sort_by_key(|c| (self.order.iter().position(|o| o.0 == c.steamid && o.1 == c.round).unwrap_or(usize::MAX), c.start));
         v
     }
 
-    /// For skins: demo path, player and ticks of the picked clips
-    pub fn skin_target(&self) -> Option<(String, String, Vec<(u32, u32)>)> {
-        if self.opening.is_some() {
-            return None;
+    /// For the render: the order of the moments inside every demo
+    pub fn order(&self) -> Vec<(String, String, u32)> {
+        let mut v: Vec<_> = self.others().into_iter().map(|e| (e.demo, e.clip.steamid, e.clip.round)).collect();
+        if let Some(p) = &self.parsed {
+            v.extend(self.mine().iter().map(|c| (p.path.clone(), c.steamid.clone(), c.round)));
         }
-        let p = self.parsed.as_ref()?;
-        let id = self.player.clone()?;
-        let ranges: Vec<(u32, u32)> = self.my_clips().iter().filter(|c| self.picked.contains(&c.round)).map(|c| (c.start.max(0) as u32, c.end.max(0) as u32)).collect();
-        if ranges.is_empty() {
-            return None;
+        v
+    }
+
+    /// Puts the moments of a demo in another order: `change` gets them as they are shown.
+    /// True if the saved reel has changed, the open demo isn't in it
+    fn rearrange(&mut self, demo: &str, change: impl FnOnce(&mut Vec<Clip>)) -> bool {
+        let id = |c: &Clip| (c.steamid.clone(), c.round);
+        if self.opening.is_none() && self.current_path().is_some_and(|p| p.eq_ignore_ascii_case(demo)) {
+            let mut v: Vec<Clip> = self.mine().into_iter().cloned().collect();
+            change(&mut v);
+            self.order = if v.is_sorted_by_key(|c| c.start) { vec![] } else { v.iter().map(id).collect() };
+            self.touched = true;
+            return false;
         }
-        Some((p.path.clone(), id, ranges))
+        let mut v: Vec<Clip> = self.reel.iter().filter(|e| e.demo == demo).map(|e| e.clip.clone()).collect();
+        change(&mut v);
+        // only the places of this demo's moments are filled anew, the other demos stay where they are
+        let mut own: Vec<reel::Entry> = self.reel.iter().filter(|e| e.demo == demo).cloned().collect();
+        own.sort_by_key(|e| v.iter().position(|c| id(c) == id(&e.clip)));
+        let mut own = own.into_iter();
+        for e in self.reel.iter_mut().filter(|e| e.demo == demo) {
+            if let Some(x) = own.next() {
+                *e = x;
+            }
+        }
+        true
+    }
+
+    /// How many moments of a player of the open demo are picked
+    fn picked_of(&self, id: &str) -> usize {
+        self.mine().iter().filter(|c| c.steamid == id).count()
+    }
+
+    /// Is this round of the chosen player picked
+    fn is_picked(&self, round: u32) -> bool {
+        self.player.as_ref().and_then(|id| self.picked.get(id)).is_some_and(|r| r.contains(&round))
+    }
+
+    /// The user changes what is picked of the chosen player
+    fn pick(&mut self, change: impl FnOnce(&mut BTreeSet<u32>)) {
+        let Some(id) = self.player.clone() else { return };
+        let set = self.picked.entry(id.clone()).or_default();
+        change(set);
+        // picked again later, a moment goes to the end and not to its old place
+        self.order.retain(|o| o.0 != id || set.contains(&o.1));
+        self.auto = None;
+        self.touched = true;
+    }
+
+    /// The best moments of the chosen player, without the user asking for them
+    fn pick_auto(&mut self) {
+        let Some(id) = self.player.clone() else { return };
+        self.picked.insert(id.clone(), self.best());
+        self.auto = Some(id);
+    }
+
+    /// Shows the moments of another player. What is picked stays, only the automatic picks of someone
+    /// who isn't you go away: they were there just because that player was shown first
+    fn show_player(&mut self, id: String, own: &[String]) {
+        if self.player.as_ref() == Some(&id) {
+            return;
+        }
+        if let Some(a) = self.auto.take().filter(|a| !own.contains(a)) {
+            self.order.retain(|o| o.0 != a);
+            self.picked.remove(&a);
+        }
+        self.player = Some(id);
+        if self.picked.values().all(BTreeSet::is_empty) {
+            self.pick_auto();
+        }
+        self.touched = true;
     }
 
     pub fn info_mut(&mut self) -> Option<&mut Value> {
@@ -359,16 +443,20 @@ impl App {
                         // this demo had picks in the reel, they come back here
                         let low = path.to_lowercase();
                         let saved: Vec<&reel::Entry> = d.reel.iter().filter(|e| e.demo.to_lowercase() == low).collect();
-                        let back = saved.first().map(|e| e.clip.steamid.clone()).filter(|id| p.players.iter().any(|x| &x.id == id));
-                        let rounds: BTreeSet<u32> = saved.iter().map(|e| e.clip.round).collect();
+                        let mut back: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+                        for e in saved.iter().filter(|e| p.players.iter().any(|x| x.id == e.clip.steamid)) {
+                            back.entry(e.clip.steamid.clone()).or_default().insert(e.clip.round);
+                        }
+                        let order: Vec<(String, u32)> = saved.iter().map(|e| (e.clip.steamid.clone(), e.clip.round)).collect();
+                        d.order = if saved.is_sorted_by_key(|e| e.clip.start) { vec![] } else { order };
                         d.parsed = Some(p);
-                        if let Some(id) = back {
-                            d.player = Some(id);
-                            d.picked = rounds;
-                            d.touched = true;
-                        } else {
-                            d.picked = d.best();
-                            d.touched = false;
+                        d.touched = !back.is_empty();
+                        d.auto = None;
+                        d.picked = back;
+                        if !d.touched {
+                            d.pick_auto();
+                        } else if !d.player.as_ref().is_some_and(|id| d.picked.contains_key(id)) {
+                            d.player = d.picked.keys().next().cloned();
                         }
                         if d.reel.iter().any(|e| e.demo.to_lowercase() == low) {
                             d.reel.retain(|e| e.demo.to_lowercase() != low);
@@ -404,35 +492,26 @@ impl App {
                 }
             }
             DMsg::Player(id) => {
-                let d = &mut self.demo;
-                if d.player.as_ref() != Some(&id) {
-                    d.player = Some(id);
-                    d.picked = d.best();
-                    d.touched = true;
-                }
+                let mut own = clipforge_core::steam::steam_ids();
+                own.push(self.my_steamid());
+                self.demo.show_player(id, &own);
             }
-            DMsg::Toggle(r) => {
-                self.demo.touched = true;
-                let p = &mut self.demo.picked;
+            DMsg::Toggle(r) => self.demo.pick(|p| {
                 if !p.remove(&r) {
                     p.insert(r);
                 }
-            }
+            }),
             DMsg::Kind(i) => self.demo.filter[i] = !self.demo.filter[i],
             DMsg::Sort(s) => self.demo.by_score = s,
             DMsg::Best => {
-                self.demo.picked = self.demo.best();
-                self.demo.touched = true;
+                let best = self.demo.best();
+                self.demo.pick(|p| *p = best);
             }
             DMsg::All => {
                 let all: BTreeSet<u32> = self.demo.rounds().iter().filter(|r| self.demo.shown(r)).map(|r| r.round).collect();
-                self.demo.picked = all;
-                self.demo.touched = true;
+                self.demo.pick(|p| *p = all);
             }
-            DMsg::Clear => {
-                self.demo.picked.clear();
-                self.demo.touched = true;
-            }
+            DMsg::Clear => self.demo.pick(BTreeSet::clear),
             DMsg::Chooser(on) => self.demo.chooser = on,
             DMsg::Close => {
                 // a parse that's still running isn't needed anymore
@@ -446,6 +525,8 @@ impl App {
                 d.fix_note = None;
                 d.player = None;
                 d.picked.clear();
+                d.order.clear();
+                d.auto = None;
                 d.chooser = false;
             }
             DMsg::Query(q) => self.demo.query = q,
@@ -464,6 +545,29 @@ impl App {
                 let low = path.to_lowercase();
                 self.demo.reel.retain(|e| e.demo.to_lowercase() != low);
                 let _ = reel::save(&self.demo.reel);
+            }
+            DMsg::Move(demo, from, to) => {
+                let saved = self.demo.rearrange(&demo, |v| {
+                    if from < v.len() && to < v.len() {
+                        let c = v.remove(from);
+                        v.insert(to, c);
+                    }
+                });
+                if saved {
+                    let _ = reel::save(&self.demo.reel);
+                }
+            }
+            DMsg::ByMatch => {
+                let d = &mut self.demo;
+                let mut demos: Vec<String> = d.reel.iter().map(|e| e.demo.clone()).collect();
+                demos.extend(d.current_path().map(str::to_string));
+                let mut saved = false;
+                for x in demos {
+                    saved |= d.rearrange(&x, |v| v.sort_by_key(|c| c.start));
+                }
+                if saved {
+                    let _ = reel::save(&self.demo.reel);
+                }
             }
             DMsg::ReelClear => {
                 let cur = self.demo.current_path().map(str::to_lowercase);
@@ -846,7 +950,7 @@ impl App {
         }
 
         let mut body = column![].spacing(14);
-        // the player is picked by clicking a name in the dossier; if the dossier failed, the pick is here
+        // whose moments are shown below, and how many of everyone's are picked already
         let counts = demo::clip_count(&p.clips);
         let mut player_btns: Vec<Element<Msg>> = Vec::new();
         for (i, pl) in p.players.iter().enumerate() {
@@ -855,17 +959,26 @@ impl App {
             let h = if on { 0.0 } else { self.hv(id) };
             let sl = self.sel(id, on);
             let n = counts.get(&pl.id).copied().unwrap_or(0);
-            let b = container(
+            let mut b = row![container(
                 column![
                     text(pl.name.clone()).font(UI_M).size(13.5).color(mix(mix(col(TEXT), Color::WHITE, h), Color::WHITE, sl)).wrapping(text::Wrapping::None),
                     text(format!("{} K · {}", pl.kills, clipforge_core::i18n::plural(n as u64, "{n} clip", "{n} clips"))).font(MONO).size(10.5).color(col(DIM)),
                 ]
                 .spacing(3),
             )
-            .padding([8, 12])
             .width(Length::Fill)
-            .clip(true)
-            .style(move |_| container::Style {
+            .clip(true)]
+            .spacing(8)
+            .align_y(iced::Alignment::Center);
+            let taken = d.picked_of(&pl.id);
+            if taken > 0 {
+                b = b.push(container(text(format!("✓ {taken}")).font(MONO_B).size(11.5).color(col(0x0b0a14)).wrapping(text::Wrapping::None)).padding([3, 9]).style(|_| container::Style {
+                    background: Some(Background::Color(col(ACC))),
+                    border: Border { radius: 999.0.into(), ..Default::default() },
+                    ..Default::default()
+                }));
+            }
+            let b = container(b).padding([8, 12]).width(Length::Fill).style(move |_| container::Style {
                 background: Some(Background::Color(mix(white(0.02 + 0.04 * h), ca(ACC, 0.1), sl))),
                 border: Border { color: mix(mix(col(LINE_HI), col(0x44444f), h), ca(ACC, 0.7), sl), width: 1.0, radius: 12.0.into() },
                 ..Default::default()
@@ -873,11 +986,7 @@ impl App {
             player_btns.push(hoverable(b, id, Msg::Demo(DMsg::Player(pl.id.clone()))));
         }
         // 5 per row: whole names, not cut off
-        if d.info.is_none() && !d.info_busy {
-            body = body.push(equal_rows(player_btns, 5));
-        } else if let Some(pl) = p.players.iter().find(|x| d.player.as_ref() == Some(&x.id)) {
-            body = body.push(text(t!("Moments of {name} · for someone else, click a name in the dossier", name = pl.name)).font(MONO).size(12).color(col(DIM)));
-        }
+        body = body.push(equal_rows(player_btns, 5));
 
         // kind filters and how many are picked
         let mut chips = row![].spacing(8).align_y(iced::Alignment::Center);
@@ -898,7 +1007,7 @@ impl App {
             chips = chips.push(hoverable(b, id, Msg::Demo(DMsg::Kind(i))));
         }
         chips = chips.push(space::horizontal());
-        chips = chips.push(text(t!("{n} selected", n = d.picked.len())).font(MONO).size(12).color(col(DIM)));
+        chips = chips.push(text(t!("{n} selected", n = d.player.as_ref().map_or(0, |id| d.picked_of(id)))).font(MONO).size(12).color(col(DIM)));
         body = body.push(chips);
 
         if rounds.iter().any(|r| r.clip.is_some()) {
@@ -924,7 +1033,7 @@ impl App {
         let mut bars = row![].spacing(3).height(SCALE_H);
         for r in &rounds {
             let hit = d.shown(r);
-            let picked = hit && d.picked.contains(&r.round);
+            let picked = hit && d.is_picked(r.round);
             let id = H::Dm(HV_BAR + r.round);
             let h = if hit { self.hv(id) } else { 0.0 };
             let frac = if r.clip.is_some() { 0.14 + (r.score() as f32 / top) * 0.86 } else { 0.08 };
@@ -974,7 +1083,7 @@ impl App {
 
     fn moment<'a>(&self, r: &RoundView<'a>, top: f32) -> Element<'a, Msg> {
         let c = r.clip.expect("only rounds with a moment are listed");
-        let picked = self.demo.picked.contains(&r.round);
+        let picked = self.demo.is_picked(r.round);
         let id = H::Dm(HV_MO + r.round);
         let h = self.hv(id);
         let (_, tier, tier_name) = demo::tier_of(c.score);
@@ -1072,17 +1181,17 @@ impl App {
         hoverable(b, id, Msg::Demo(DMsg::Toggle(r.round)))
     }
 
-    /// Reel: everything that goes to the render, by demo. The open demo is the first row, then moments
-    /// picked in other demos. "+ moments from another demo" keeps the open demo's picks in the reel.
+    /// Reel: everything that goes to the render, by demo, in the order of the video: moments picked in
+    /// other demos, then the open one. "+ moments from another demo" keeps the open demo's picks in the reel.
     fn reel_card(&self) -> Element<'_, Msg> {
         let d = &self.demo;
         let others = d.others();
         // by demo, in the order they were added
-        let mut demos: Vec<(String, String, String, Vec<Clip>)> = Vec::new();
+        let mut demos: Vec<(String, String, String, Vec<(Clip, String)>)> = Vec::new();
         for e in &others {
             match demos.iter_mut().find(|x| x.0 == e.demo) {
-                Some(x) => x.3.push(e.clip.clone()),
-                None => demos.push((e.demo.clone(), e.title.clone(), e.map.clone(), vec![e.clip.clone()])),
+                Some(x) => x.3.push((e.clip.clone(), e.player.clone())),
+                None => demos.push((e.demo.clone(), e.title.clone(), e.map.clone(), vec![(e.clip.clone(), e.player.clone())])),
             }
         }
         let mine = d.mine();
@@ -1090,26 +1199,34 @@ impl App {
         let n_demos = demos.len() + usize::from(!mine.is_empty());
         let mut body = column![].spacing(8);
 
-        let line = |map: &str, title: String, clips: Vec<Clip>, tail: Element<'static, Msg>, current: bool| -> Element<'static, Msg> {
+        let own = demos.iter().any(|x| !x.3.is_sorted_by_key(|c| c.0.start)) || !mine.is_sorted_by_key(|c| c.start);
+        if mine.len() > 1 || demos.iter().any(|x| x.3.len() > 1) {
+            let hint = text(t!("The video goes in this order. Drag a moment to change its place.")).size(12.5).color(col(DIM));
+            // the height is fixed: the button comes right after a drop and must not move the tiles
+            let back = own.then(|| self.chip_btn(H::Dm(HV_REEL_ORDER), t!("By the match"), Msg::Demo(DMsg::ByMatch)));
+            body = body.push(row![hint, space::horizontal()].push(back).height(32).align_y(iced::Alignment::Center));
+        }
+        let line = |map: &str, demo: String, title: String, clips: Vec<(Clip, String)>, tail: Element<'static, Msg>, current: bool| -> Element<'static, Msg> {
             let tint = col(home::map_tint(map));
             let mut name = column![].spacing(3);
             if !map.is_empty() {
                 name = name.push(text(home::map_name(map)).font(UI_M).size(13.5).color(Color::WHITE));
             }
             name = name.push(text(title).font(MONO).size(11).color(col(DIM)).wrapping(text::Wrapping::None));
-            let mut tags = row![].spacing(5);
-            if clips.is_empty() {
-                tags = tags.push(text(t!("nothing picked")).font(MONO).size(11.5).color(col(DIM)));
-            }
-            for c in clips {
+            let empty = clips.is_empty();
+            let mut tiles: Vec<(String, Element<'static, Msg>)> = Vec::new();
+            for (c, player) in clips {
                 let lead = if c.clutch > 0 { format!("1v{}", c.clutch) } else { c.tags.first().map(|t| demo::tag_label(t)).unwrap_or_else(|| format!("{}K", c.kills)) };
-                let kc = kind_color(&c.kind);
-                tags = tags.push(container(text(format!("R{:02} {lead}", c.round)).font(MONO_B).size(10.5).color(kc)).padding([2, 7]).style(move |_| container::Style {
-                    background: Some(Background::Color(fade(kc, 0.08))),
-                    border: Border { color: fade(kc, 0.55), width: 1.0, radius: 6.0.into() },
-                    ..Default::default()
-                }));
+                let (kc, key) = (kind_color(&c.kind), format!("{} {}", c.steamid, c.round));
+                let what = row![text(format!("R{:02}", c.round)).font(MONO).size(11).color(col(DIM)), text(lead).font(MONO_B).size(11).color(kc)].spacing(7);
+                let who = text(player).font(UI_M).size(12.5).color(col(TEXT)).wrapping(text::Wrapping::None);
+                tiles.push((key, container(column![what, who].spacing(3)).padding([6, 10]).max_width(170).clip(true).into()));
             }
+            let tags: Element<'static, Msg> = if empty {
+                text(t!("nothing picked")).font(MONO).size(11.5).color(col(DIM)).into()
+            } else {
+                crate::reorder::reorder(tiles, move |from, to| Msg::Demo(DMsg::Move(demo.clone(), from, to))).into()
+            };
             let stripe = container(Space::new()).width(3).height(Length::Fill).style(move |_| container::Style {
                 background: Some(Background::Color(tint)),
                 border: Border { radius: 2.0.into(), ..Default::default() },
@@ -1118,7 +1235,7 @@ impl App {
             let r = row![
                 stripe,
                 container(name).width(Length::Fixed(230.0)).clip(true),
-                container(tags.wrap()).width(Length::Fill),
+                container(tags).width(Length::Fill),
                 tail,
             ]
             .spacing(14)
@@ -1135,7 +1252,8 @@ impl App {
                 .into()
         };
 
-        if let Some(p) = d.parsed.as_ref().filter(|_| d.opening.is_none()) {
+        // the open demo is the last one in the video too
+        let open = d.parsed.as_ref().filter(|_| d.opening.is_none()).map(|p| {
             let map = d.info.as_ref().and_then(|i| i["map"].as_str()).map(str::to_string).unwrap_or_else(|| {
                 self.arc.list.iter().find(|a| a.path.eq_ignore_ascii_case(&p.path)).map(|a| a.map().to_string()).unwrap_or_default()
             });
@@ -1144,8 +1262,9 @@ impl App {
                 ..Default::default()
             })
             .into();
-            body = body.push(line(&map, self.demo_title(&p.path), mine.iter().map(|c| (*c).clone()).collect(), badge, true));
-        }
+            let clips: Vec<(Clip, String)> = mine.iter().map(|c| ((*c).clone(), p.players.iter().find(|x| x.id == c.steamid).map_or_else(|| c.name.clone(), |x| x.name.clone()))).collect();
+            line(&map, p.path.clone(), self.demo_title(&p.path), clips, badge, true)
+        });
         for (i, (path, title, map, clips)) in demos.into_iter().enumerate() {
             let id = HV_REEL + 2 * i as u32;
             let x = H::Dm(id + 1);
@@ -1155,12 +1274,13 @@ impl App {
                 border: Border { color: mix(col(LINE_HI), ca(RED, 0.5), h), width: 1.0, radius: 8.0.into() },
                 ..Default::default()
             });
-            let acts: Element<Msg> = row![self.chip_btn(H::Dm(id), t!("Change"), Msg::Demo(DMsg::Open(path.clone()))), hoverable(del, x, Msg::Demo(DMsg::ReelRemove(path)))]
+            let acts: Element<Msg> = row![self.chip_btn(H::Dm(id), t!("Change"), Msg::Demo(DMsg::Open(path.clone()))), hoverable(del, x, Msg::Demo(DMsg::ReelRemove(path.clone())))]
                 .spacing(8)
                 .align_y(iced::Alignment::Center)
                 .into();
-            body = body.push(line(&map, title, clips, acts, false));
+            body = body.push(line(&map, path, title, clips, acts, false));
         }
+        body = body.push(open);
 
         // add moments from another demo: recent ones from the archive, or a file
         let mut add = row![self.chip_btn(H::Dm(HV_REEL_ADD), if d.adding { t!("Hide") } else { t!("+ moments from another demo") }, Msg::Demo(DMsg::Adding(!d.adding)))]
@@ -1206,7 +1326,11 @@ impl App {
             items.push(hoverable(file, id, Msg::Demo(DMsg::ReelAdd(None))));
             body = body.push(equal_rows(items, 4));
         }
-        let meta = if total > 0 {
+        let meta = if total > 0 && n_demos == 1 && own {
+            t!("{clips} · in your order", clips = clipforge_core::i18n::plural(total as u64, "{n} clip", "{n} clips"))
+        } else if total > 0 && n_demos == 1 {
+            t!("{clips} · in the order of the match", clips = clipforge_core::i18n::plural(total as u64, "{n} clip", "{n} clips"))
+        } else if total > 0 {
             t!("{clips} from {demos}, all in one render", clips = clipforge_core::i18n::plural(total as u64, "{n} clip", "{n} clips"), demos = clipforge_core::i18n::plural(n_demos as u64, "{n} demo", "{n} demos"))
         } else {
             t!("empty for now, click moments above").into()
@@ -1262,6 +1386,22 @@ fn hoverable<'a>(e: impl Into<Element<'a, Msg>>, id: H, msg: Msg) -> Element<'a,
     mouse_area(e).on_press(msg).on_enter(Msg::Hover(id, true)).on_exit(Msg::Hover(id, false)).interaction(mouse::Interaction::Pointer).into()
 }
 
+/// An open demo with seven picked moments of two players, 14 seconds each
+#[cfg(test)]
+pub fn with_moments() -> DemoUi {
+    let clip = |id: &str, round: u32, kind: &str, clutch| Clip { steamid: id.into(), round, clutch, kills: 3, start: round as i64 * 1000, end: round as i64 * 1000 + 896, kind: kind.into(), ..Default::default() };
+    let mut d = DemoUi { reel: vec![], ..Default::default() };
+    d.parsed = Some(Parsed {
+        path: "a.dem".into(),
+        players: [("1", "Harrow"), ("2", "MrBuckets")].map(|(id, name)| demo::Player { id: id.into(), name: name.into(), kills: 1, slot: Some(1) }).to_vec(),
+        clips: vec![clip("1", 1, "multi", 0), clip("1", 2, "ace", 0), clip("2", 13, "clutch", 2), clip("1", 22, "multi", 0), clip("2", 25, "multi", 0), clip("2", 33, "multi", 0), clip("1", 36, "multi", 0)],
+        ..Default::default()
+    });
+    d.picked = [("1", vec![1, 2, 22, 36]), ("2", vec![13, 25, 33])].map(|(id, r)| (id.to_string(), r.into_iter().collect())).into();
+    d.player = Some("1".into());
+    d
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1275,6 +1415,164 @@ mod tests {
         assert_eq!(first(&["", "friend", "me"]).as_deref(), Some("friend"));
         assert_eq!(first(&["nobody"]).as_deref(), Some("best"));
         assert_eq!(first_player(&[], &["me".into()]), None);
+    }
+
+    #[test]
+    fn picks_of_several_players_stay() {
+        let clip = |id: &str, round: u32, kind: &str| Clip { steamid: id.into(), round, start: round as i64 * 1000, kind: kind.into(), ..Default::default() };
+        let player = |id: &str| demo::Player { id: id.into(), name: id.into(), kills: 1, slot: Some(1) };
+        let open = |first: &str| {
+            let mut d = DemoUi { reel: vec![], ..Default::default() };
+            d.parsed = Some(Parsed {
+                path: "a.dem".into(),
+                players: ["best", "me", "friend"].map(player).to_vec(),
+                clips: vec![clip("best", 1, "ace"), clip("me", 3, "ace"), clip("me", 9, "multi"), clip("friend", 5, "clutch"), clip("friend", 3, "multi")],
+                ..Default::default()
+            });
+            d.player = Some(first.into());
+            d.pick_auto();
+            d
+        };
+        let own = ["me".to_string()];
+        let picked = |d: &DemoUi| d.mine().iter().map(|c| (c.steamid.clone(), c.round)).collect::<Vec<_>>();
+        let of = |v: &[(&str, u32)]| v.iter().map(|x| (x.0.to_string(), x.1)).collect::<Vec<_>>();
+
+        // your own best moments stay, the friend's are up to you
+        let mut d = open("me");
+        d.show_player("friend".into(), &own);
+        assert_eq!(picked(&d), of(&[("me", 3)]));
+        d.pick(|p| { p.insert(5); });
+        d.show_player("me".into(), &own);
+        assert_eq!(picked(&d), of(&[("me", 3), ("friend", 5)]));
+        assert_eq!((d.picked_of("me"), d.picked_of("friend"), d.picked_len()), (1, 1, 2));
+        // the same round of another player isn't picked with it
+        d.show_player("friend".into(), &own);
+        assert!(!d.is_picked(3) && d.is_picked(5));
+        assert_eq!(d.targets().unwrap().1.iter().map(|t| t.0.id.as_str()).collect::<Vec<_>>(), ["me", "friend"]);
+
+        // you aren't the one shown first: those automatic picks go away
+        let mut d = open("best");
+        d.show_player("friend".into(), &own);
+        assert_eq!(picked(&d), of(&[("friend", 5)]));
+        // unless they were changed by hand
+        let mut d = open("best");
+        d.pick(|p| { p.insert(1); });
+        d.show_player("friend".into(), &own);
+        assert_eq!(picked(&d), of(&[("best", 1)]));
+    }
+
+    #[test]
+    fn moments_go_in_the_order_they_are_dragged_to() {
+        let clip = |id: &str, round: u32| Clip { steamid: id.into(), round, start: round as i64 * 1000, ..Default::default() };
+        let mut d = DemoUi { reel: vec![], ..Default::default() };
+        d.parsed = Some(Parsed {
+            path: "a.dem".into(),
+            players: ["me", "friend"].map(|id| demo::Player { id: id.into(), slot: Some(1), ..Default::default() }).to_vec(),
+            clips: vec![clip("me", 3), clip("me", 9), clip("friend", 5), clip("friend", 7)],
+            ..Default::default()
+        });
+        d.player = Some("me".into());
+        d.pick(|p| p.extend([3, 9]));
+        d.show_player("friend".into(), &[]);
+        d.pick(|p| p.extend([5]));
+        let rounds = |d: &DemoUi| d.order().iter().map(|o| o.2).collect::<Vec<_>>();
+        let swap = |d: &mut DemoUi, demo: &str, from: usize, to: usize| d.rearrange(demo, |v| { let c = v.remove(from); v.insert(to, c); });
+        assert_eq!(rounds(&d), [3, 5, 9]);
+        // the open demo isn't in the saved reel, there's nothing to write
+        assert!(!swap(&mut d, "a.dem", 2, 0));
+        assert_eq!(rounds(&d), [9, 3, 5]);
+        // a new moment goes to the end, and so does one that is taken out and picked again
+        d.pick(|p| { p.insert(7); });
+        assert_eq!(rounds(&d), [9, 3, 5, 7]);
+        d.show_player("me".into(), &[]);
+        d.pick(|p| { p.remove(&9); });
+        d.pick(|p| { p.insert(9); });
+        assert_eq!(rounds(&d), [3, 5, 7, 9]);
+        // dragged back into the order of the match by hand: there's no order of your own anymore
+        swap(&mut d, "a.dem", 0, 1);
+        assert!(!d.order.is_empty());
+        swap(&mut d, "a.dem", 0, 1);
+        assert!(d.order.is_empty());
+
+        // another demo of the reel keeps its place, only its own moments move
+        let e = |demo: &str, round| reel::Entry { demo: demo.into(), clip: clip("me", round), ..Default::default() };
+        d.reel = vec![e("b.dem", 1), e("c.dem", 2), e("b.dem", 4)];
+        swap(&mut d, "b.dem", 0, 1);
+        assert_eq!(d.reel.iter().map(|e| (e.demo.as_str(), e.clip.round)).collect::<Vec<_>>(), [("b.dem", 4), ("c.dem", 2), ("b.dem", 1)]);
+    }
+
+    /// Takes a moment of the reel with the mouse and carries it to another place.
+    /// CLIPFORGE_PAGE=<folder> also saves a picture of every frame
+    #[test]
+    fn a_moment_is_dragged_with_the_mouse() {
+        use iced::advanced::renderer::Headless;
+        use iced::{Point, Size, window};
+        use iced_runtime::user_interface::{Cache, UserInterface};
+        use std::time::Duration;
+        let mut app = App::new().0;
+        app.demo = with_moments();
+        for f in crate::FONTS {
+            iced::advanced::graphics::text::font_system().write().unwrap().load_font(std::borrow::Cow::Borrowed(f));
+        }
+        let mut r = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(crate::UI, 14.0.into(), Some("tiny-skia"))).unwrap();
+        let (w, h) = (1300u32, 210u32);
+        let size = Size::new(w as f32, h as f32);
+        let out = std::env::var("CLIPFORGE_PAGE").ok();
+        let (mut now, mut n, mut cache) = (Instant::now(), 0, Some(Cache::new()));
+        // one frame of the window: the mouse first, then the picture
+        let mut frame = |app: &mut App, at: Point, press: Option<bool>, show: bool| {
+            let mut ui = UserInterface::build(app.reel_card(), size, cache.take().unwrap(), &mut r);
+            let mut ev = vec![iced::Event::Mouse(mouse::Event::CursorMoved { position: at })];
+            ev.extend(press.map(|p| iced::Event::Mouse(if p { mouse::Event::ButtonPressed(mouse::Button::Left) } else { mouse::Event::ButtonReleased(mouse::Button::Left) })));
+            now += Duration::from_millis(16);
+            ev.push(iced::Event::Window(window::Event::RedrawRequested(now)));
+            let mut msgs = Vec::new();
+            let (state, _) = ui.update(&ev, mouse::Cursor::Available(at), &mut r, &mut iced::advanced::clipboard::Null, &mut msgs);
+            let hand = match state {
+                iced_runtime::user_interface::State::Updated { mouse_interaction, .. } => mouse_interaction,
+                _ => mouse::Interaction::None,
+            };
+            if let Some(dir) = out.as_ref().filter(|_| show) {
+                ui.draw(&mut r, &iced::Theme::Dark, &iced::advanced::renderer::Style { text_color: col(TEXT) }, mouse::Cursor::Available(at));
+                let px = r.screenshot(Size::new(w, h), 1.0, col(crate::BG));
+                ::image::RgbaImage::from_raw(w, h, px).unwrap().save(format!("{dir}/{n:03}.png")).unwrap();
+                n += 1;
+            }
+            cache = Some(ui.into_cache());
+            for m in msgs {
+                if let Msg::Demo(m @ DMsg::Move(..)) = m {
+                    drop(app.demo_update(m));
+                }
+            }
+            hand
+        };
+        let rounds = |app: &App| app.demo.mine().iter().map(|c| c.round).collect::<Vec<_>>();
+        let first = rounds(&app);
+        assert_eq!(first, [1, 2, 13, 22, 25, 33, 36]);
+        // the tiles are found by the shape of the cursor over them
+        let y = (60..h).step_by(6).map(|y| y as f32).find(|y| (300..w).step_by(30).any(|x| frame(&mut app, Point::new(x as f32, *y), None, false) == mouse::Interaction::Grab)).expect("tiles") + 20.0;
+        let over: Vec<f32> = (200..w).step_by(5).map(|x| x as f32).filter(|x| frame(&mut app, Point::new(*x, y), None, false) == mouse::Interaction::Grab).collect();
+        let (left, right) = (over[0] + 30.0, over[over.len() - 1] - 30.0);
+        // a click without moving changes nothing
+        frame(&mut app, Point::new(left, y), Some(true), false);
+        frame(&mut app, Point::new(left, y), Some(false), false);
+        assert_eq!(rounds(&app), first);
+        let mut go = |app: &mut App, from: f32, to: f32| {
+            frame(app, Point::new(from, y), Some(true), true);
+            for i in 1..=40 {
+                let k = i as f32 / 40.0;
+                let hand = frame(app, Point::new(from + (to - from) * k * k * (3.0 - 2.0 * k), y + 14.0 * (k * 3.1).sin()), None, true);
+                assert!(hand == mouse::Interaction::Grabbing, "{hand:?}");
+            }
+            for _ in 0..12 { frame(app, Point::new(to, y), None, true); }
+            frame(app, Point::new(to, y), Some(false), true);
+            for _ in 0..30 { frame(app, Point::new(to, y), None, true); }
+        };
+        go(&mut app, left, right);
+        assert_eq!(rounds(&app), [2, 13, 22, 25, 33, 36, 1]);
+        go(&mut app, right, left);
+        assert_eq!(rounds(&app), first);
+        assert!(app.demo.order.is_empty());
     }
 
     #[test]

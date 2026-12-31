@@ -415,10 +415,11 @@ fn play(open: &mut Session, s: &Shot, info: &Info, out: &Path, raw: &Path, on: S
     for n in 1.. {
         g.play(info.slot, std::slice::from_ref(&sound), s.to + 6, n > 1 || !(split || cfg!(test) && std::env::var_os("LOOSE").is_some()), &|| ())?;
         let take = raw.join(&sound.name).join("take0000");
-        let Some(away) = eyes.away(&Cam::read(&take, info, s)?) else { break };
-        log::warn!("cs2: sound: {away}");
-        if n == TRIES { return Err(t!("CS2 kept showing something else instead of the player, try again").into()); }
-        fs::remove_dir_all(raw.join(&sound.name)).map_err(|e| e.to_string())?;
+        let Some((what, say)) = eyes.fault(Cam::read(&take, info, s)) else { break };
+        log::warn!("cs2: sound: {what}");
+        if n == TRIES { return Err(say); }
+        // there is none if nothing was recorded
+        let _ = fs::remove_dir_all(raw.join(&sound.name));
     }
     log::info!("cs2: sound and camera in {:.1} s", t.elapsed().as_secs_f64());
     on(75, 100);
@@ -672,6 +673,17 @@ impl Eyes {
     }
 }
 
+impl Eyes {
+    /// Why a recording has to be made again: for the log, and for the user when it was the last try
+    fn fault(&self, cam: Result<Cam, String>) -> Option<(String, String)> {
+        match cam {
+            Ok(c) => self.away(&c).map(|a| (a, t!("CS2 kept showing something else instead of the player, try again").into())),
+            // a hiccup of the game: frames at a wrong time, or none at all
+            Err(e) => Some((e.clone(), e)),
+        }
+    }
+}
+
 /// Camera of a take: one line per recorded frame
 struct Cam {
     /// time of every frame from the clip start, in 1/UNIT of a 60th of a second
@@ -913,6 +925,26 @@ mod tests {
                 assert!(plan.takes.len() <= 24 && (raw > 0) == (s.blur > 0.0), "{}", plan.takes.len());
             }
         }
+    }
+
+    /// One late frame makes a recording useless, but it is worth another try
+    #[test]
+    fn a_hiccup_is_recorded_again() {
+        let dir = std::env::temp_dir().join(format!("fraglight_cam_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let info = Info { slot: 1, offset: 0.0, kills: vec![], over: None, crosshair: String::new() };
+        let s = shot(60, Mode::ToCsgo, Play::One, &[], 0.0);
+        let eyes = Eyes(vec![[0.0; 3]; 60]);
+        let read = |x: f64, late: f64| {
+            let rows: String = (0..60).map(|k| format!("{:.6} {x} 0 0 0 0 0 90\n", s.from as f64 / TICK + k as f64 / 60.0 + if k == 30 { late } else { 0.0 })).collect();
+            fs::write(dir.join("a.cam"), rows).unwrap();
+            eyes.fault(Cam::read(&dir, &info, &s)).is_some()
+        };
+        assert!(!read(0.0, 0.0));
+        assert!(read(0.0, 0.005));
+        assert!(read(500.0, 0.0));
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(eyes.fault(Cam::read(&dir, &info, &s)).is_some());
     }
 
     /// Records the clip from the environment: DEMO, STEAMID, FROM, TO, WINDOWS (511-607,700-700), BLUR, SIZE (960x720), OUT;

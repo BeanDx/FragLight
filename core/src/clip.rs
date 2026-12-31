@@ -14,6 +14,8 @@ pub struct Fx {
     /// full: the game's HUD, match: ClipForge HUD, game: as in game (mirv_pov), killfeed: killfeed only
     pub hud: String,
     pub keys: bool,
+    /// the player's name in the video when its moments belong to several players
+    pub nick: bool,
     pub cam_victim: bool,
     pub replay_mark: bool,
     pub replay_voice: bool,
@@ -49,6 +51,10 @@ impl Fx {
         crate::rec::pixel::Parts { weapons: self.pixel && self.pixel_weapons, hud: self.pixel && self.pixel_hud, sounds: self.pixel && self.pixel_sounds }
     }
     /// HUD of the recording: the pixel one is drawn over the game's own full HUD
+    /// The spectator panel says whose moment it is, every other HUD doesn't
+    pub fn hud_has_name(&self) -> bool {
+        self.hud_mode() == "full" && !self.pixel_parts().hud
+    }
     pub fn hud_mode(&self) -> &str {
         if self.pixel_parts().hud { "full" } else { &self.hud }
     }
@@ -63,6 +69,7 @@ impl Default for Fx {
             hide_demo_ui: true,
             hud: "full".into(),
             keys: false,
+            nick: true,
             cam_victim: true,
             replay_mark: true,
             replay_voice: false,
@@ -139,6 +146,9 @@ pub struct ClipSettings {
     pub blur: bool,
     pub blur_samples: u32,
     pub blur_short: bool,
+    /// length of the trail in 60ths of a second, like on the CS:GO tab. 0: settings from before it could be chosen
+    #[serde(default = "no_len")]
+    pub blur_len: f32,
     pub fov: u32,
     pub aspect: String,
     pub stretch: bool,
@@ -148,6 +158,8 @@ pub struct ClipSettings {
     pub vm: Viewmodel,
     pub use_gpu: bool,
         pub merge: Merge,
+    /// a light copy next to the video, for phones and messengers
+    pub phone: bool,
     pub cut_gaps: bool,
     pub tail_secs: u32,
     /// track picked on the Sound step and its loudness, 0..1
@@ -164,6 +176,7 @@ impl Default for ClipSettings {
             blur: true,
             blur_samples: 3,
             blur_short: false,
+            blur_len: 1.0,
             fov: 90,
             aspect: "16:9".into(),
             stretch: true,
@@ -173,6 +186,7 @@ impl Default for ClipSettings {
             vm: Viewmodel::default(),
             use_gpu: true,
             merge: Merge::default(),
+            phone: false,
             cut_gaps: true,
             tail_secs: 4,
             music: None,
@@ -200,6 +214,11 @@ pub fn bitrate(res_id: &str) -> (u32, u32) {
 }
 
 pub const BLUR_SAMPLES: [u32; 3] = [3, 6, 12];
+pub const BLUR_LEN: (f32, f32) = (0.1, 4.0);
+
+fn no_len() -> f32 {
+    0.0
+}
 pub const MAX_REC_FPS: u32 = 960;
 pub const GAP: (u32, u32, u32) = (10, 3, 5);
 
@@ -213,10 +232,37 @@ pub fn dead_time(a: i64, b: i64) -> Option<(i64, i64)> {
 pub const TAIL_SECS: (u32, u32, u32) = (2, 12, 4);
 
 impl ClipSettings {
+    /// The trail was as long as a frame of the video before its length could be chosen: it stays so for old settings
+    fn with_len(mut self) -> Self {
+        if self.blur_len <= 0.0 {
+            self.blur_len = (600.0 / self.fps.max(1) as f32).round() / 10.0;
+        }
+        self.blur_len = self.blur_len.clamp(BLUR_LEN.0, BLUR_LEN.1);
+        self
+    }
+    /// What is left of the trail with the 180° shutter
+    pub fn blur_real(&self) -> f32 {
+        if self.blur_short { self.blur_len / 2.0 } else { self.blur_len }
+    }
     /// How many times more frames are recorded than end up in the video (rec_mult in render.rs)
     pub fn rec_mult(&self) -> u32 {
         let blur = if self.blur { 3.max(self.blur_samples.min(MAX_REC_FPS / self.fps.max(1))) } else { 1 };
         blur.max(if self.fx.slowmo { 3 } else { 1 })
+    }
+    /// Mbit/s of the video, about. Measured on real renders, 1706x960 at 120 fps with an AMD GPU is 60 to 150
+    pub fn mbps(&self, gpu: Option<&str>) -> f64 {
+        let r = self.res();
+        let mut m = bitrate(r.0).0 as f64 * (self.fps.max(1) as f64 / 60.0).powf(0.7);
+        if self.aspect == "4:3" && self.stretch { m *= 4.0 / 3.0; }
+        if self.fx.ultra { m *= 1.3; }
+        // a long trail wipes the details out
+        if self.blur && self.blur_len >= 2.0 { m *= 0.75; }
+        // GPUs need more bits for the same picture, and AMD holds the quality no matter how many it takes
+        m * match gpu.filter(|_| self.use_gpu) {
+            Some("h264_amf") => 2.5,
+            Some(_) => 1.5,
+            None => 1.0,
+        }
     }
     /// Resolution for the aspect ratio: the saved one, or the first match if it belongs to another aspect
     pub fn res(&self) -> (&'static str, &'static str, &'static str, u32, u32) {
@@ -231,8 +277,8 @@ fn file() -> PathBuf {
 
 pub fn load(video_default: &crate::settings::VideoDefault) -> ClipSettings {
     if let Ok(raw) = fs::read(file()) {
-        if let Ok(c) = serde_json::from_slice(&raw) {
-            return c;
+        if let Ok(c) = serde_json::from_slice::<ClipSettings>(&raw) {
+            return c.with_len();
         }
     }
     use crate::settings::legacy;
@@ -269,6 +315,7 @@ pub fn load(video_default: &crate::settings::VideoDefault) -> ClipSettings {
     if !BLUR_SAMPLES.contains(&c.blur_samples) {
         c.blur_samples = 3;
     }
+    let c = c.with_len();
     let _ = save(&c);
     c
 }
@@ -288,6 +335,17 @@ pub fn save(c: &ClipSettings) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// Real videos: Mbit/s from their files next to the guess
+    #[test]
+    fn the_size_guess_is_near_real_videos() {
+        let mut c = ClipSettings { aspect: "4:3".into(), res_id: "1280x960".into(), fps: 120, blur_len: 2.5, ..Default::default() };
+        c.fx.ultra = true;
+        let near = |got: f64, real: f64| assert!((real / 1.5..real * 1.5).contains(&got), "{got} for {real}");
+        near(c.mbps(Some("h264_amf")), 79.0);
+        c.blur_len = 1.0;
+        near(c.mbps(Some("h264_amf")), 105.0);
+    }
+
     #[test]
     fn old_clip_parses() {
         let raw = r#"{"fx":{"slowmo":false,"hud":"match","killFlash":true,"flashColor":"white"},"voice":"none","fps":240,"blur":true,"blurSamples":12,"aspect":"16:9","resId":"3840x2160","pad":{"before":1.5,"after":2},"useGpu":true}"#;
@@ -297,5 +355,9 @@ mod tests {
         assert!(c.fx.kill_flash && c.fx.hide_demo_ui);
         assert_eq!(c.rec_mult(), 4); // 960/240
         assert_eq!(c.res().2, "4K");
+        // the trail stays as long as it was: a frame of the video
+        assert_eq!((c.blur_len, c.with_len().blur_len), (0.0, 0.3));
+        let len = |fps, blur_len| ClipSettings { fps, blur_len, ..Default::default() }.with_len().blur_len;
+        assert_eq!((len(60, 0.0), len(120, 0.0), len(120, 2.5), len(60, 9.0)), (1.0, 0.5, 2.5, 4.0));
     }
 }

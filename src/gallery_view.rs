@@ -149,6 +149,7 @@ fn title(c: &ClipFile) -> String {
     } else {
         c.name.rsplit_once('.').map_or(c.name.as_str(), |(s, _)| s).to_string()
     };
+    let base = if clipforge_core::gallery::is_phone(&c.name) { t!("{base} · for phone", base) } else { base };
     match c.kills {
         0 => base,
         k if k >= 5 => t!("{base} · ace", base),

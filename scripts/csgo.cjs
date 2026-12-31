@@ -279,7 +279,8 @@ write('clip.txt', clip.join('\n') + '\n');
 
 // ---- the camera
 const live = [...players[0].r.values()].filter((r) => r.is_alive).sort((x, y) => x.tick - y.tick);
-if (!live.length) fail('the player is not in this part of the demo');
+// dead before it starts: a kill later in the round is that of a grenade, or of a bot the player took over. The render leaves such a part out
+if (!live.some((r) => r.tick >= FROM)) return console.log(JSON.stringify({ map, frames: 0, kills: [], death: FROM, board: null }));
 const cam = ['frame,x,y,z,pitch,yaw,roll,fov_h'];
 for (let k = 0, i = 0; k < Math.floor((N * 60) / RATE); k++) {
   const t = FROM + (k * RATE) / 60 - LAG;

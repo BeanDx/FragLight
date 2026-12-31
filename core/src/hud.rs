@@ -892,10 +892,172 @@ fn speed_monitor(c: &mut Ctx, s: &Value, x: f32, y: f32, w: f32, h: f32, k: f32)
 
 // ---------- clip frames ----------
 
+// ---------- whose moment it is ----------
+
+/// Where the player's name goes
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Place {
+    /// in the middle of the bottom row of our own HUD, all the time
+    Row,
+    /// under the score of the game's HUD, a few seconds at the start, like the game's own notices.
+    /// The HUD moves with the player's settings
+    Top(HudBox),
+    /// the frame is clean: at the bottom, a few seconds at the start
+    Flash,
+}
+
+/// How the game places its HUD: safezoney and hud_scaling
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HudBox {
+    pub edge: f32,
+    pub scale: f32,
+}
+impl Default for HudBox {
+    fn default() -> Self {
+        HudBox { edge: 1.0, scale: 1.0 }
+    }
+}
+impl HudBox {
+    /// From cs2_machine_convars.vcfg
+    pub fn read(vcfg: &str) -> HudBox {
+        let mut b = HudBox::default();
+        for l in vcfg.lines() {
+            let mut p = l.split('"').skip(1).step_by(2);
+            let (Some(k), Some(v)) = (p.next(), p.next().and_then(|v| v.parse::<f32>().ok())) else { continue };
+            match k.split('$').next() {
+                Some("safezoney") => b.edge = v.clamp(0.5, 1.0),
+                Some("hud_scaling") => b.scale = v.clamp(0.5, 1.5),
+                _ => {}
+            }
+        }
+        b
+    }
+}
+
+pub struct Nick {
+    name: String,
+    /// a font that has all the letters, None is the font of the HUD
+    font: Option<&'static [u8]>,
+    avatar: Option<Pixmap>,
+    place: Place,
+    /// second it appears at
+    from: f64,
+}
+
+const FLASH_IN: f64 = 0.25;
+const FLASH_HOLD: f64 = 3.0;
+const FLASH_OUT: f64 = 0.5;
+
+impl Nick {
+    /// avatar: bytes of a picture
+    pub fn new(name: &str, avatar: Option<&[u8]>, place: Place, from: f64) -> Nick {
+        let avatar = avatar.and_then(|b| image::load_from_memory(b).ok()).and_then(|i| {
+            let i = i.to_rgba8();
+            let mut p = Pixmap::new(i.width(), i.height())?;
+            for (d, s) in p.pixels_mut().iter_mut().zip(i.pixels()) {
+                *d = tiny_skia::ColorU8::from_rgba(s[0], s[1], s[2], s[3]).premultiply();
+            }
+            Some(p)
+        });
+        Nick { name: name.trim().to_string(), font: font_for(name), avatar, place, from }
+    }
+
+    /// 0..1 at a second of the clip
+    fn alpha(&self, t: f64) -> f32 {
+        let t = t - self.from;
+        match self.place {
+            Place::Flash | Place::Top(_) => (t / FLASH_IN).min((FLASH_HOLD + FLASH_OUT - t) / FLASH_OUT).clamp(0.0, 1.0) as f32,
+            _ => (t >= 0.0) as u8 as f32,
+        }
+    }
+
+    /// Seconds when it looks different than before
+    fn times(&self) -> Vec<f64> {
+        if self.place == Place::Row {
+            return vec![self.from];
+        }
+        let ramp = |a: f64, len: f64| (0..=(len * 30.0).round() as usize).map(move |i| a + i as f64 / 30.0);
+        ramp(self.from, FLASH_IN).chain([self.from + FLASH_IN]).chain(ramp(self.from + FLASH_HOLD, FLASH_OUT)).chain([self.from + FLASH_HOLD + FLASH_OUT]).collect()
+    }
+}
+
+/// Names have any letters in them: the first font that has them all, or the one that has the most
+fn font_for(name: &str) -> Option<&'static [u8]> {
+    static MORE: OnceLock<Vec<&'static [u8]>> = OnceLock::new();
+    let lacks = |d: &'static [u8]| face(d, 700.0).map_or(usize::MAX, |f| name.chars().filter(|c| !c.is_whitespace() && f.glyph_index(*c).is_none()).count());
+    let own = lacks(font().data);
+    if own == 0 {
+        return None;
+    }
+    let more = MORE.get_or_init(|| {
+        let files = ["segoeuib.ttf", "msyhbd.ttc", "malgunbd.ttf", "YuGothB.ttc", "leelauib.ttf", "seguisym.ttf"];
+        files.iter().filter_map(|f| std::fs::read(Path::new(r"C:\Windows\Fonts").join(f)).ok()).map(|d| &*Box::leak(d.into_boxed_slice())).collect()
+    });
+    more.iter().copied().map(|d| (lacks(d), d)).min_by_key(|x| x.0).filter(|x| x.0 < own).map(|x| x.1)
+}
+
+/// The name in a size that fits the width; one that is still too long is cut
+fn fit(c: &mut Ctx, name: &str, weight: f32, size: f32, least: f32, width: f32) -> String {
+    c.font(weight, size);
+    let w = c.measure(name);
+    if w <= width {
+        return name.to_string();
+    }
+    c.font(weight, (size * width / w).max(least));
+    let mut s: Vec<char> = name.chars().collect();
+    let mut out = name.to_string();
+    while c.measure(&out) > width && s.pop().is_some() {
+        out = format!("{}...", s.iter().collect::<String>().trim_end());
+    }
+    out
+}
+
+fn draw_nick(c: &mut Ctx, n: &Nick) {
+    let (w, h) = (c.w(), c.h());
+    let k = w.min(h) / 1080.0;
+    c.save();
+    c.st.family = n.font;
+    c.shadow(rgba(0, 0, 0, 0.75), 6.0 * k);
+    let band = 96.0 * k;
+    let free = w - 2.0 * 540.0 * k;
+    let (room, mid) = match n.place {
+        // between the radar and the killfeed, right under the players
+        Place::Top(b) => (w - 2.0 * 400.0 * k * b.scale, h * (1.0 - b.edge) / 2.0 + 200.0 * k * b.scale),
+        // the row has room between the health and the weapon
+        _ if free >= 300.0 * k => (free, h - band / 2.0),
+        // a tall frame doesn't, there it goes over the row
+        _ => (w * 0.7, h - band * 1.5 - 16.0 * k),
+    };
+    let (a, gap) = (56.0 * k, 16.0 * k);
+    let pic = if n.avatar.is_some() { a + gap } else { 0.0 };
+    let t = fit(c, &n.name, 700.0, 42.0 * k, 24.0 * k, room - pic);
+    let all = pic + c.measure(&t);
+    let x = w / 2.0 - all / 2.0;
+    // the same darkening as under the rest of the row, fading to both sides
+    let half = all / 2.0 + 150.0 * k;
+    c.save();
+    c.shadow(Color::TRANSPARENT, 0.0);
+    // in one piece: two halves leave a light seam in the middle at some widths of the name
+    let dark = |v| rgba(0, 0, 0, v);
+    c.st.fill = Fill::Linear(w / 2.0 - half, 0.0, w / 2.0 + half, 0.0, vec![(0.0, dark(0.0)), (0.275, dark(0.45)), (0.5, dark(0.6)), (0.725, dark(0.45)), (1.0, dark(0.0))]);
+    c.fill_rect(w / 2.0 - half, mid - band / 2.0, 2.0 * half, band);
+    c.restore();
+    if let Some(p) = &n.avatar {
+        let (sx, sy) = (a / p.width() as f32, a / p.height() as f32);
+        let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
+        c.pm.draw_pixmap(0, 0, p.as_ref(), &paint, Transform::from_row(sx, 0.0, 0.0, sy, x, mid - a / 2.0), None);
+    }
+    c.fill_color(hex(WHITE));
+    c.st.base = Base::Middle;
+    c.fill_text(&t, x + pic, mid);
+    c.restore();
+}
+
 struct Seg {
     key: String,
     hud: Option<Value>,
     keys: Option<Value>,
+    nick: f32,
     t: f64,
 }
 
@@ -906,7 +1068,7 @@ fn hud_segments(samples: &[Value], clip_start: f64) -> Vec<Seg> {
         if out.last().is_some_and(|l| l.key == key) {
             continue;
         }
-        out.push(Seg { key, hud: Some(s.clone()), keys: None, t: ((n(&s["t"]) - clip_start) / TICKRATE).max(0.0) });
+        out.push(Seg { key, hud: Some(s.clone()), keys: None, nick: 0.0, t: ((n(&s["t"]) - clip_start) / TICKRATE).max(0.0) });
     }
     out
 }
@@ -929,20 +1091,20 @@ fn key_segments(kd: &Value, clip_start: f64) -> Vec<Seg> {
         let sh: Vec<i64> = shots.iter().map(|st| ((st - from) / step).round() as i64 - a as i64).filter(|j| *j >= 0 && (*j as usize) < trail.len()).collect();
         let state = serde_json::json!({ "keys": kv, "speed": speed.get(i).copied().unwrap_or(0.0), "trail": trail, "shots": sh });
         let key = serde_json::to_string(&[&state["keys"], &state["trail"], &state["shots"]]).unwrap_or_default();
-        out.push(Seg { key, hud: None, keys: Some(state), t: (tick - clip_start) / TICKRATE });
+        out.push(Seg { key, hud: None, keys: Some(state), nick: 0.0, t: (tick - clip_start) / TICKRATE });
     }
     out
 }
 
 /// Frames of one clip: PNGs and hud.ffconcat in dir. data is {hud, keys} from scripts/hud.cjs;
-/// panels: whether to draw the match HUD; end: second where the clip itself ends (replays and spawn come after, no HUD)
-pub fn render_frames(data: &Value, clip_start: i64, w: u32, h: u32, dir: &Path, end: Option<f64>, panels: bool, stop: &dyn Fn() -> bool) -> Result<(), String> {
+/// panels: whether to draw the match HUD; nick: whose moment it is; end: second where the clip itself ends (replays and spawn come after, no HUD)
+pub fn render_frames(data: &Value, clip_start: i64, w: u32, h: u32, dir: &Path, end: Option<f64>, panels: bool, nick: Option<&Nick>, stop: &dyn Fn() -> bool) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let cs = clip_start as f64;
     let raw = if panels { hud_segments(data["hud"].as_array().map(Vec::as_slice).unwrap_or(&[]), cs) } else { vec![] };
     let keys = key_segments(&data["keys"], cs);
     let hidden = |t: f64| end.is_some_and(|e| t >= e);
-    let mut times: Vec<f64> = std::iter::once(0.0).chain(raw.iter().map(|x| x.t)).chain(keys.iter().map(|x| x.t)).chain(end).filter(|t| *t >= 0.0).collect();
+    let mut times: Vec<f64> = std::iter::once(0.0).chain(raw.iter().map(|x| x.t)).chain(keys.iter().map(|x| x.t)).chain(nick.map(Nick::times).unwrap_or_default()).chain(end).filter(|t| *t >= 0.0).collect();
     times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     times.dedup();
     let mut segs: Vec<Seg> = Vec::new();
@@ -956,13 +1118,15 @@ pub fn render_frames(data: &Value, clip_start: i64, w: u32, h: u32, dir: &Path, 
         }
         let hs = (hi >= 0).then(|| &raw[hi as usize]);
         let ks = (ki >= 0).then(|| &keys[ki as usize]);
-        let seg = if hidden(t) || (hs.is_none() && ks.is_none()) {
-            Seg { key: "empty".into(), hud: None, keys: None, t }
+        let shown = nick.map_or(0.0, |n| n.alpha(t));
+        let seg = if hidden(t) || (hs.is_none() && ks.is_none() && shown <= 0.0) {
+            Seg { key: "empty".into(), hud: None, keys: None, nick: 0.0, t }
         } else {
             Seg {
-                key: format!("{}|{}", hs.map_or("", |x| x.key.as_str()), ks.map_or("", |x| x.key.as_str())),
+                key: format!("{}|{}|{shown:.2}", hs.map_or("", |x| x.key.as_str()), ks.map_or("", |x| x.key.as_str())),
                 hud: hs.and_then(|x| x.hud.clone()),
                 keys: ks.and_then(|x| x.keys.clone()),
+                nick: shown,
                 t,
             }
         };
@@ -972,6 +1136,12 @@ pub fn render_frames(data: &Value, clip_start: i64, w: u32, h: u32, dir: &Path, 
         segs.push(seg);
     }
     let mut ctx = Ctx::new(w, h).ok_or(t!("HUD frame: invalid size"))?;
+    // it's the same in all frames, so it's drawn once
+    let name_pic = nick.and_then(|n| {
+        let mut c = Ctx::new(w, h)?;
+        draw_nick(&mut c, n);
+        Some(c.pm)
+    });
     let mut cache: HashMap<String, String> = HashMap::new();
     let mut list = String::from("ffconcat version 1.0\n");
     for (i, s) in segs.iter().enumerate() {
@@ -988,6 +1158,9 @@ pub fn render_frames(data: &Value, clip_start: i64, w: u32, h: u32, dir: &Path, 
                 }
                 if let Some(kd) = &s.keys {
                     draw_keys(&mut ctx, kd);
+                }
+                if let Some(p) = name_pic.as_ref().filter(|_| s.nick > 0.0) {
+                    ctx.pm.draw_pixmap(0, 0, p.as_ref(), &PixmapPaint { opacity: s.nick, ..Default::default() }, Transform::identity(), None);
                 }
     ctx.pm.save_png(dir.join(&name)).map_err(|e| t!("HUD frame: {e}", e))?;
                 cache.insert(s.key.clone(), name.clone());
@@ -1023,6 +1196,89 @@ pub fn sample_png(path: &Path, w: u32, h: u32) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn hud_settings_of_the_game_are_read() {
+        let b = HudBox::read("\t\t\"safezonex\"\t\t\"1\"\n\t\t\"safezoney\"\t\t\"0.85\"\n\t\t\"hud_scaling$3\"\t\t\"0.9\"\n");
+        assert_eq!(b, HudBox { edge: 0.85, scale: 0.9 });
+        assert_eq!(HudBox::read("nothing"), HudBox::default());
+    }
+
+    #[test]
+    fn the_name_is_shown_when_it_should_be() {
+        let dir = std::env::temp_dir().join(format!("fl_nick_{}", std::process::id()));
+        let frames = |place, from| {
+            let _ = std::fs::remove_dir_all(&dir);
+            render_frames(&Value::Null, 0, 640, 360, &dir, Some(8.0), false, Some(&Nick::new("somebody", None, place, from)), &|| false).unwrap();
+            let list = std::fs::read_to_string(dir.join("hud.ffconcat")).unwrap();
+            let files: Vec<String> = list.lines().filter_map(|l| l.strip_prefix("file '")).map(|l| l.trim_end_matches('\'').to_string()).collect();
+            let times: Vec<f64> = list.lines().filter_map(|l| l.strip_prefix("duration ")).map(|d| d.parse().unwrap()).collect();
+            let ink = |f: &String| Pixmap::load_png(dir.join(f)).unwrap().pixels().iter().map(|p| p.alpha() as u32).max().unwrap();
+            (files.iter().map(ink).collect::<Vec<_>>(), times)
+        };
+        // all the time, but not in the replays after the clip
+        let (ink, times) = frames(Place::Row, 0.0);
+        assert!(ink.len() == 3 && ink[0] > 150 && ink[1] == 0 && times == [8.0], "{ink:?} {times:?}");
+        // after the camera has flown in
+        let (ink, times) = frames(Place::Row, 2.0);
+        assert!(ink[0] == 0 && ink[1] > 150 && times[..2] == [2.0, 6.0], "{ink:?} {times:?}");
+        // a few seconds, coming and going softly
+        for place in [Place::Flash, Place::Top(HudBox::default())] {
+            let (ink, times) = frames(place, 0.0);
+            let top = ink.iter().position(|i| *i == *ink.iter().max().unwrap()).unwrap();
+            assert!(ink[0] == 0 && ink[..=top].is_sorted() && *ink.last().unwrap() == 0, "{ink:?}");
+            assert!((times.iter().sum::<f64>() - 3.5).abs() < 0.01 && times.iter().any(|t| *t > 2.5), "{times:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_and_foreign_names_fit() {
+        let mut c = Ctx::new(1440, 1080).unwrap();
+        assert_eq!(fit(&mut c, "short", 700.0, 42.0, 24.0, 360.0), "short");
+        let t = fit(&mut c, &"W".repeat(60), 700.0, 42.0, 24.0, 360.0);
+        assert!(t.ends_with("...") && t.len() > 8 && c.measure(&t) <= 360.0, "{t}");
+        assert!(font_for("Harrow").is_none());
+        if Path::new(r"C:\Windows\Fonts\msyhbd.ttc").exists() {
+            assert!(font_for("玩家").is_some());
+        }
+    }
+
+    /// The band under the name has no seam, whatever the width of the name is
+    #[test]
+    fn the_band_is_in_one_piece() {
+        for place in [Place::Row, Place::Top(HudBox::default()), Place::Flash] {
+            for n in 1..=24 {
+                let name = &"Harrow MrBuckets il1 WMW"[..n];
+                let mut c = Ctx::new(1920, 1080).unwrap();
+                draw_nick(&mut c, &Nick::new(name, None, place, 0.0));
+                let alpha = |x: u32, y: u32| c.pm.pixel(x, y).unwrap().alpha() as i32;
+                // a few pixels under the top edge of the band, over the letters
+                let y = (0..1080).find(|&y| alpha(900, y) > 100).unwrap() + 4;
+                for x in 1..1920 {
+                    let step = (alpha(x, y) - alpha(x - 1, y)).abs();
+                    assert!(step <= 3, "{name:?}: a step of {step} at {x}");
+                }
+            }
+        }
+    }
+
+    /// CLIPFORGE_NICK=<folder>: the name in every place, to look at
+    #[test]
+    fn name_pictures() {
+        let Some(out) = std::env::var_os("CLIPFORGE_NICK") else { return };
+        let av = std::fs::read(Path::new(&out).join("avatar.png")).ok();
+        for (f, name, place, w, h) in [
+            ("row", "MrBuckets", Place::Row, 1920, 1080), ("row43", "MrBuckets", Place::Row, 1440, 1080), ("tall", "MrBuckets", Place::Row, 1080, 1920),
+            ("top", "Harrow", Place::Top(HudBox::default()), 1920, 1080), ("long", "a very long name 玩家 of somebody", Place::Top(HudBox::default()), 1440, 1080),
+        ] {
+            let mut c = Ctx::new(w, h).unwrap();
+            draw_nick(&mut c, &Nick::new(name, av.as_deref(), place, 0.0));
+            c.pm.save_png(Path::new(&out).join(format!("o_{f}.png"))).unwrap();
+        }
+    }
+
     // real demo: CF_HUD_DEMO=<.dem> CF_HUD_OUT=<folder>
     #[test]
     fn demo_frames() {
@@ -1034,7 +1290,7 @@ mod tests {
         let raw = crate::rec::render::parse_hud(demo.clone(), c.steamid.clone(), ranges, Some("hud,keys".into())).unwrap();
         let v: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
         let t = std::time::Instant::now();
-        super::render_frames(&v[0], c.start, 1280, 960, std::path::Path::new(&out), Some((c.end - c.start) as f64 / 64.0), true, &|| false).unwrap();
+        super::render_frames(&v[0], c.start, 1280, 960, std::path::Path::new(&out), Some((c.end - c.start) as f64 / 64.0), true, None, &|| false).unwrap();
         eprintln!("frames: {:?}", t.elapsed());
     }
 

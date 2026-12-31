@@ -118,8 +118,8 @@ fn strip_class(c: &str) -> String {
 }
 
 impl App {
-    /// Every demo of the render: the open one (if moments are picked in it), then the reel's.
-    /// Skins are kept per demo and player, and the render repaints each demo with its own choice
+    /// Every player of every demo of the render: the open one (if moments are picked in it), then the reel's.
+    /// Skins are kept per demo and player
     fn sk_targets(&self) -> Vec<SkTarget> {
         if self.tab == crate::tab::CSGO {
             let mut v: Vec<SkTarget> = Vec::new();
@@ -133,14 +133,17 @@ impl App {
             return v;
         }
         let mut v: Vec<SkTarget> = Vec::new();
-        if let Some((path, player, ranges)) = self.demo.skin_target() {
-            v.push(SkTarget { path, player, name: String::new(), ranges, map: self.demo_map(), open: true });
+        if let Some((p, players)) = self.demo.targets() {
+            for (x, rounds) in players {
+                let ranges = p.clips.iter().filter(|c| c.steamid == x.id && rounds.contains(&c.round)).map(|c| (c.start.max(0) as u32, c.end.max(0) as u32)).collect();
+                v.push(SkTarget { path: p.path.clone(), player: x.id.clone(), name: x.name.clone(), ranges, map: self.demo_map(), open: true });
+            }
         }
         for e in self.demo.others() {
             let r = (e.clip.start.max(0) as u32, e.clip.end.max(0) as u32);
             match v.iter_mut().find(|t| t.path == e.demo && t.player == e.clip.steamid) {
                 Some(t) => t.ranges.push(r),
-                None => v.push(SkTarget { path: e.demo.clone(), player: e.clip.steamid.clone(), name: String::new(), ranges: vec![r], map: e.map.clone(), open: false }),
+                None => v.push(SkTarget { path: e.demo.clone(), player: e.clip.steamid.clone(), name: e.player.clone(), ranges: vec![r], map: e.map.clone(), open: false }),
             }
         }
         v
@@ -578,7 +581,7 @@ impl App {
         self.card(t!("Skins"), sum, body, Length::Fill)
     }
 
-    /// With several demos: whose skins the list shows, and buttons that give them all the same
+    /// With several players or demos: whose skins the list shows, and buttons that give them all the same
     fn sk_demos<'a>(&'a self, mut body: iced::widget::Column<'a, Msg>, targets: &[SkTarget]) -> iced::widget::Column<'a, Msg> {
         if targets.len() > 1 {
             let cur = self.sk_target().map(|t| t.key());
@@ -594,15 +597,15 @@ impl App {
                 chips = chips.push(self.target_chip(H::Sk(HV_TGT + i as u32), label, Some(&k) == cur.as_ref(), Msg::Skin(SkMsg::Target(k))));
             }
             body = body.push(column![
-                text(t!("Skins are kept for each demo of the render. Pick a demo:")).size(12.5).color(col(DIM)),
+                text(t!("Every player has their own skins in every demo. Whose to change:")).size(12.5).color(col(DIM)),
                 iced::widget::scrollable(chips).direction(iced::widget::scrollable::Direction::Horizontal(iced::widget::scrollable::Scrollbar::new().width(4).scroller_width(4))),
             ].spacing(8));
             let mut all = row![].spacing(8);
             if self.sk.choice.knife.is_some() || self.sk.choice.gloves.is_some() {
-                all = all.push(self.sk_chip(H::Sk(HV_ALL), t!("Knife and gloves in every demo of the render"), true, Msg::Skin(SkMsg::KnifeAll)));
+                all = all.push(self.sk_chip(H::Sk(HV_ALL), t!("Knife and gloves for everyone in the render"), true, Msg::Skin(SkMsg::KnifeAll)));
             }
             if !self.sk.choice.is_empty() {
-                all = all.push(self.sk_chip(H::Sk(HV_ALL_SKINS), t!("All skins in every demo of the render"), true, Msg::Skin(SkMsg::SkinsAll)));
+                all = all.push(self.sk_chip(H::Sk(HV_ALL_SKINS), t!("All skins for everyone in the render"), true, Msg::Skin(SkMsg::SkinsAll)));
             }
             body = body.push(all);
         }

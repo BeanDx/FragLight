@@ -77,10 +77,12 @@ impl App {
     pub(crate) fn render_input(&self) -> Option<Input> {
         // a reel: other demos' moments first, then what's picked in the open one
         let mut sources = job::Source::from_reel(&self.demo.others());
-        if let Some((parsed, player, rounds)) = self.demo.render_target() {
-            // the saved choice: the Skins step may be showing another demo of the reel right now
-            let choice = clipforge_core::skincat::choice(&parsed.path, &player);
-            sources.push(job::Source::of(&parsed, &player, &rounds, choice).ok()?);
+        if let Some((parsed, players)) = self.demo.targets() {
+            for (player, rounds) in players {
+                // the saved choice: the Skins step may be showing someone else's right now
+                let choice = clipforge_core::skincat::choice(&parsed.path, &player.id);
+                sources.push(job::Source::of(parsed, &player.id, rounds, choice).ok()?);
+            }
         }
         if sources.is_empty() {
             return None;
@@ -88,6 +90,7 @@ impl App {
         let p = &self.settings.paths;
         Some(Input {
             sources,
+            order: self.demo.order(),
             clip: self.clip.clone(),
             hlae: p.hlae.clone(),
             cs2: p.cs2.clone(),
@@ -214,7 +217,7 @@ impl App {
                     Ev::Overlay(o) => crate::overlay::feed(o),
                     Ev::Done(_) | Ev::Error(_) => crate::overlay::kill(),
         // "Highlight ready" and render notes become a corner notification
-                    Ev::Toast(t) => crate::toast::clips(t.hlae.clone(), t.clips.iter().map(|c| (c.path.clone(), c.name.clone())).collect()),
+                    Ev::Toast(t) => crate::toast::clips(t.hlae.clone(), t.clips.iter().filter(|c| !clipforge_core::gallery::is_phone(&c.name)).map(|c| (c.path.clone(), c.name.clone())).collect()),
                     Ev::Note(n) => crate::toast::note(&n.tag, &n.title, &n.sub, &n.action),
                     _ => {}
                 }
@@ -303,9 +306,14 @@ impl App {
             );
         } else {
         let label = if r.checking { t!("Checking the system...") } else { t!("Start render") };
+            c = c.push(self.phone_switch());
+            let mut size = format!("≈ {}", self.est_size());
+            if self.clip.phone {
+                size += &t!(" + {size} for the phone", size = self.est_phone());
+            }
             let mut line = row![
             text(clipforge_core::i18n::plural(n as u64, "{n} clip", "{n} clips")).font(MONO).size(13).color(col(TEXT)),
-                text(format!("≈ {} MB", self.est_size())).font(MONO).size(13).color(col(DIM)),
+                text(size).font(MONO).size(13).color(col(DIM)),
                 space::horizontal(),
             ]
             .spacing(18)

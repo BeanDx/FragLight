@@ -18,6 +18,7 @@ const HV_NEXT: u32 = 21;
 const HV_RATIO: u32 = 30; // +i
 const HV_RES: u32 = 40; // +i
 const HV_BLUR: u32 = 60; // +i
+const HV_LEN: u32 = 64; // +i
 // switches (H::Switch): Settings uses 0 and 1
 const SW_STRETCH: u8 = 10;
 const SW_MERGE: u8 = 11;
@@ -27,10 +28,11 @@ const SW_SHORT: u8 = 14;
 const SW_GPU: u8 = 15;
 const SW_TRIM: u8 = 16;
 const SW_GAPS: u8 = 17;
+const SW_PHONE: u8 = 18;
 // effects and camera: SW_FX + Fx flag number
 const SW_FX: u8 = 30;
 const HV_GFX: u32 = 70; // +i
-const HV_HUD: u32 = 80; // +i
+// 80..84: HUD cards (hud_view.rs)
 const HV_FLASH: u32 = 90; // +i
 const HV_VOICE: u32 = 100; // +i
 
@@ -48,6 +50,7 @@ pub enum FxFlag {
     ReplayMark,
     ReplayVoice,
     VoiceTail,
+    Nick,
 }
 
 impl FxFlag {
@@ -64,6 +67,7 @@ impl FxFlag {
             FxFlag::ReplayMark => f.replay_mark,
             FxFlag::ReplayVoice => f.replay_voice,
             FxFlag::VoiceTail => f.voice_tail,
+            FxFlag::Nick => f.nick,
         }
     }
     fn set(self, f: &mut clip::Fx, v: bool) {
@@ -79,6 +83,7 @@ impl FxFlag {
             FxFlag::ReplayMark => &mut f.replay_mark,
             FxFlag::ReplayVoice => &mut f.replay_voice,
             FxFlag::VoiceTail => &mut f.voice_tail,
+            FxFlag::Nick => &mut f.nick,
         } = v;
     }
     fn sw(self) -> u8 {
@@ -98,13 +103,6 @@ const GFX_HELP: [&str; 4] = [
     "Like the Cinematic preset: the game is recorded through ReShade with depth-based effects: soft shadows in corners, colored bounce light from walls, reflections on floors and glass, glow and film color. Bright and moody, but walls can get grainy.",
     "The cleanest picture: the game is recorded at twice the needed size and scaled down when assembled, so no jaggies, sharper textures, averaged noise. ReShade uses its own grain-free preset. Needs a virtual resolution above your screen's (AMD VSR or NVIDIA DSR).",
     "The meme highlight look: no lighting or shadows, blurry textures. Only on while recording, your CS2 settings stay as they are.",
-];
-/// Game HUD in the recording: id, name, explanation
-const HUD_MODES: [(&str, &str, &str); 4] = [
-    ("full", "As in demo", "The spectator HUD as is: player panel at the bottom, money, weapons, killfeed."),
-    ("killfeed", "Killfeed only", "Hides the whole HUD except the killfeed in the top right. A clean shot for editing."),
-    ("game", "As in game", "The real CS2 HUD from the player's eyes: health, armor, ammo, money, radar, scoreboard. Done by an HLAE hook with mirv_pov."),
-    ("match", "FragLight HUD", "A HUD like a player's in a match, with values from the demo: money, health, armor, ammo, the scoreboard with score and round time."),
 ];
 const FLASH_COLORS: [(&str, &str, u32); 3] = [("pink", "Pink", 0xff7ad9), ("white", "White", 0xffffff), ("gold", "Gold", 0xffc857)];
 const VOICE_MODES: [(&str, &str); 4] = [("none", "Off"), ("all", "All"), ("team", "Teammates"), ("enemy", "Enemies")];
@@ -128,10 +126,12 @@ pub enum CMsg {
     Stretch(bool),
     Merge(bool),
     Keep(bool),
+    Phone(bool),
     Fps(u32),
     Fov(u32),
     Blur(bool),
     Samples(u32),
+    Len(f32),
     Short(bool),
     UseGpu(bool),
     Trim(bool),
@@ -209,6 +209,10 @@ impl App {
                 c.merge.keep = on;
                 sw = Some((SW_KEEP, on));
             }
+            CMsg::Phone(on) => {
+                c.phone = on;
+                sw = Some((SW_PHONE, on));
+            }
             CMsg::Fps(v) => c.fps = v,
             CMsg::Fov(v) => c.fov = v,
             CMsg::Blur(on) => {
@@ -216,6 +220,7 @@ impl App {
                 sw = Some((SW_BLUR, on));
             }
             CMsg::Samples(n) => c.blur_samples = n,
+            CMsg::Len(v) => c.blur_len = v,
             CMsg::Short(on) => {
                 c.blur_short = on;
                 sw = Some((SW_SHORT, on));
@@ -276,7 +281,7 @@ impl App {
             }
             1 => {
                 let r = c.res();
-                let blur = if c.blur { format!(" · blur {}×{}", c.blur_samples, if c.blur_short { " 180°" } else { "" }) } else { String::new() };
+                let blur = if c.blur { format!(" · blur {:.1}{}", c.blur_len, if c.blur_short { " 180°" } else { "" }) } else { String::new() };
                 format!("{} · {} · {} fps{blur}", r.2, c.aspect, c.fps)
             }
             2 => {
@@ -312,13 +317,36 @@ impl App {
                 0 => t!("as in demo").into(),
                 n => t!("replaced: {n}", n),
             },
-            _ => format!("≈ {} MB", self.est_size()),
+            _ => format!("≈ {}", self.est_size()),
         }
     }
 
-    pub(crate) fn est_size(&self) -> u32 {
-        let (mbps, _) = clip::bitrate(self.clip.res().0);
-        ((self.picked_n() as u32 * 14 + 10) * mbps) / 8
+    /// Size of the video by its length and settings, about
+    pub(crate) fn est_size(&self) -> String {
+        self.size_at(self.clip.mbps(self.gpu.as_ref().and_then(|g| g.as_deref())))
+    }
+
+    /// Size of its light copy
+    pub(crate) fn est_phone(&self) -> String {
+        let r = self.clip.res();
+        self.size_at(if r.3.min(r.4) >= 900 { 14.0 } else { 8.0 })
+    }
+
+    fn size_at(&self, mbps: f64) -> String {
+        let mb = self.demo.picked_secs(&self.clip) * mbps / 8.0;
+        // it's a guess, so no 1287 MB
+        if mb >= 1000.0 { t!("{gb} GB", gb = format!("{:.1}", mb / 1000.0)) } else { t!("{mb} MB", mb = (mb / 10.0).ceil() * 10.0) }
+    }
+
+    pub(crate) fn phone_switch(&self) -> Element<'_, Msg> {
+        let on = self.clip.phone;
+        self.switch(
+            SW_PHONE,
+            on,
+            t!("For phone | Telegram"),
+            t!("Makes a second file next to the video, a lighter one: up to 1080p and 60 fps. Easy to send in Telegram and watch on a phone. The main video stays the same, the render takes a bit longer"),
+            Msg::Clip(CMsg::Phone(!on)),
+        )
     }
 
     // ---------- view ----------
@@ -520,7 +548,13 @@ impl App {
 
         // right column: blur, encoding, trimming, viewmodel
         let samples = row(BLUR_SAMPLES.iter().enumerate().map(|(i, n)| self.pill(H::St(HV_BLUR + i as u32), blur_label(*n), c.blur_samples == *n, Msg::Clip(CMsg::Samples(*n))))).spacing(8);
+        // the same names and numbers as on the CS:GO tab
+        let lens = row(crate::csgo_view::BLUR.iter().skip(1).enumerate().map(|(i, (v, name))| self.pill(H::St(HV_LEN + i as u32), clipforge_core::i18n::tr(name), (c.blur_len - v).abs() < 0.05, Msg::Clip(CMsg::Len(*v))))).spacing(8);
         let blur_opts = column![
+            row![text(t!("Strength")).size(13.5).color(col(TEXT)), space::horizontal(), text(format!("{:.1}", c.blur_len)).font(MONO_B).size(13).color(col(ACC))],
+            lens,
+            slider(clip::BLUR_LEN.0..=clip::BLUR_LEN.1, c.blur_len, |v| Msg::Clip(CMsg::Len(v))).step(0.1_f32).height(20).style(slider_style),
+            container(text(blur_tip(c)).size(12).color(col(DIM))).padding(iced::Padding::ZERO.bottom(6)),
             row![
                 text(t!("Smoothness")).size(13.5).color(col(TEXT)),
                 space::horizontal(),
@@ -571,7 +605,7 @@ impl App {
         self.card(t!("Video"), self.step_sum(1), cols, Length::Fill)
     }
 
-    fn fx_switch<'a>(&self, flag: FxFlag, label: &'a str, hint: &'a str) -> Element<'a, Msg> {
+    pub(crate) fn fx_switch<'a>(&self, flag: FxFlag, label: &'a str, hint: &'a str) -> Element<'a, Msg> {
         let on = flag.get(&self.clip.fx);
         self.switch(flag.sw(), on, label, hint, Msg::Clip(CMsg::Fx(flag, !on)))
     }
@@ -653,12 +687,11 @@ impl App {
         .spacing(10);
         let toggles = crate::equal::equal(vec![left.into(), right.into()], 32.0);
 
-        let hud = row(HUD_MODES.iter().enumerate().map(|(i, (id, name, _))| self.pill(H::St(HV_HUD + i as u32), clipforge_core::i18n::tr(name), fx.hud == *id, Msg::Clip(CMsg::Hud(id))))).spacing(8);
-        let hud_help = HUD_MODES.iter().find(|m| m.0 == fx.hud).map_or("", |m| clipforge_core::i18n::tr(m.2));
-        let hud: Element<Msg> = if fx.pixel_parts().hud { crate::pixel_view::hud_note() } else { column![hud, text(hud_help).size(12.5).color(col(DIM))].spacing(10).into() };
+        let hud: Element<Msg> = if fx.pixel_parts().hud { crate::pixel_view::hud_note() } else { column![self.hud_cards(), text(self.hud_help()).size(12.5).color(col(DIM))].spacing(10).into() };
         let hud_block = column![
-            sub(t!("game HUD"), t!("Which parts of the game HUD show up in the recording.")),
+            sub(t!("HUD in the video"), t!("What is on the screen in the video. Point at a picture to see it bigger.")),
             hud,
+            self.nick_switch(),
             self.fx_switch(FxFlag::Keys, t!("Keys and speed"), t!("WASD, mouse and player speed on the left of the screen, so counter-strafing shows")),
         ]
         .spacing(10);
@@ -753,6 +786,21 @@ fn voice_sum(voice: &str) -> &'static str {
         "enemy" => t!("voices: enemies"),
         _ => t!("game audio"),
     }
+}
+
+/// Advice for the strength that is chosen
+fn blur_tip(c: &clip::ClipSettings) -> String {
+    let mut s = if c.blur_short {
+        t!("The 180° shutter below cuts the trail in half: {a} turns into {b}. For a strong blur turn it off.", a = format!("{:.1}", c.blur_len), b = format!("{:.2}", c.blur_real()).trim_end_matches('0').trim_end_matches('.'))
+    } else if c.blur_len >= 1.5 {
+        t!("Leave the 180° shutter below off: it cuts the trail in half, and a strong blur turns into a normal one.").to_string()
+    } else {
+        t!("How long the trail behind motion is.").to_string()
+    };
+    if c.blur_real() >= 1.5 && c.fps * c.rec_mult() < 720 && c.blur_samples < 12 {
+        s = format!("{s} {}", t!("On quick turns the trail may fall apart into separate pictures: choose a higher smoothness."));
+    }
+    s
 }
 
 fn blur_label(n: u32) -> &'static str {

@@ -261,6 +261,12 @@ fn pawn_index(ctx: &Context, steamid: u64) -> Option<u32> {
         .map(|h| h & HANDLE_INDEX)
 }
 
+/// The weapon a player's handle points to. A dead player keeps the handles of what they had, and the place of a weapon that is
+/// gone goes to a new one, of any player: only the number of the handle tells them apart
+fn weapon_at<'a>(ctx: &'a Context, handle: u32) -> Option<&'a Entity> {
+    ctx.entities().get_by_index((handle & HANDLE_INDEX) as usize).ok().filter(|w| w.handle() == handle && is_weapon(w.class().name()))
+}
+
 fn read_finish(e: &Entity, attrs: &str) -> Option<Finish> {
     let (mut paint, mut seed, mut wear) = (None, 0.0, 0.0);
     // slots past the vector size are leftovers (from the class baseline: another player's skin)
@@ -322,8 +328,6 @@ struct Scanner {
     gloves: Option<Item>,
     // instances the player held in the clips (guns and knives), those are what we change
     weapon_ids: HashMap<ItemId, u16>,
-    // (weapon, paint kit) of what the player held: used to recognize the skin in the class baseline
-    held_paints: HashSet<(u16, u32)>,
 }
 
 impl Observer for Scanner {
@@ -339,12 +343,11 @@ impl Observer for Scanner {
         let Ok(pawn) = ctx.entities().get_by_index(pi as usize) else { return Ok(()) };
 
         if let Some(h) = prop_u32(pawn, "m_pWeaponServices.m_hActiveWeapon").filter(|_| in_clips) {
-            if let Ok(w) = ctx.entities().get_by_index((h & HANDLE_INDEX) as usize) {
-                if is_weapon(w.class().name()) && !is_knife(w.class().name()) {
+            if let Some(w) = weapon_at(ctx, h) {
+                if !is_knife(w.class().name()) {
                     if let Some(item) = item_of(w) {
             // stock instances too: their skin attributes get added
                         for id in item_ids(w) { self.weapon_ids.insert(id, item.def); }
-                        if let Some(f) = item.finish { self.held_paints.insert((item.def, f.paint)); }
             // prefer the skinned one if the player held both a default and a skinned instance
                         let better = self.weapons.get(&item.def).is_none_or(|old| old.finish.is_none());
                         if better { self.weapons.insert(item.def, item); }
@@ -355,12 +358,11 @@ impl Observer for Scanner {
         // knives from all of the player's weapons, even if they never pulled it out in a clip
         for i in 0..16 {
             let Some(h) = prop_u32(pawn, &format!("m_pWeaponServices.m_hMyWeapons.{i:04}")) else { break };
-            if let Ok(w) = ctx.entities().get_by_index((h & HANDLE_INDEX) as usize) {
+            if let Some(w) = weapon_at(ctx, h) {
                 if is_knife(w.class().name()) {
                     if let Some(item) = item_of(w) {
             // remember the knife even without a skin: its model can still be swapped
                         for id in item_ids(w) { self.weapon_ids.insert(id, item.def); }
-                        if let Some(f) = item.finish { self.held_paints.insert((item.def, f.paint)); }
                         let better = self.knives.get(&item.def).is_none_or(|old| old.finish.is_none());
                         if better { self.knives.insert(item.def, item); }
                     }
@@ -409,7 +411,6 @@ struct Painter {
     steamid: u64,
     plan: Plan,
     weapon_ids: HashMap<ItemId, u16>,
-    held_paints: HashSet<(u16, u32)>,
     // original knife index by instance handle (after the swap the state already holds the new one)
     orig_def: HashMap<u32, u16>,
     // AnimAssetData table: without the new knife model's skeleton row the game crashes loading it.
@@ -446,6 +447,10 @@ pub struct Rewrite {
     pub seeks: Vec<u32>,
     /// the player holds everything in the right hand
     pub right_hand: bool,
+    /// the input already has the skins of other players: what this one held is looked up in the demo without them
+    pub original: Option<String>,
+    /// the match's last kill, when the end of match screen is already cut out of the input
+    pub over: Option<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -505,7 +510,7 @@ impl Painter {
         }
     }
 
-    // a real (not baseline) instance the player held, or with the player's own skin
+    // an instance the player held, or with the player's own skin
     fn is_mine(&self, e: &Entity) -> bool {
         item_ids(e).iter().any(|id| self.weapon_ids.contains_key(id)) || owned_skin(e, self.steamid)
     }
@@ -537,7 +542,8 @@ impl DemoRewriter for Painter {
     }
 
     fn rewrite_packet_message(&mut self, ctx: &Context, tick: u32, kind: i32, _: &[u8]) -> Result<MessageRewrite, ParserError> {
-        if self.over.is_some() && self.left.is_none() && tick != self.checked {
+        // before the first tick the number is u32::MAX
+        if self.over.is_some_and(|o| tick >= o && tick != u32::MAX) && self.left.is_none() && tick != self.checked {
             self.checked = tick;
             let here = ctx.entities().iter().any(|e| {
                 e.class().name() == "CCSPlayerController" && prop_u32(e, "m_iConnected") == Some(0)
@@ -610,6 +616,9 @@ impl DemoRewriter for Painter {
     }
         // fields of the current packet (item ID and controller included) are in the state by now
     fn replace_entity_field(&mut self, ctx: &Context, _: EntityEvents, e: &Entity, name: &str, v: &FieldValue) -> Option<FieldValue> {
+        // The class baseline is what every object of the class starts with, a new knife in it would go to other players too.
+        // What an item takes from it is added to the item itself, see add_entity_fields
+        if e.index() == 0 && e.handle() == 0 { return None; }
         let class = e.class().name();
         if class == RULES {
             if name != PHASE { return None; }
@@ -636,19 +645,9 @@ impl DemoRewriter for Painter {
             if !is_def && !is_model && !is_sub && rest.is_none() { return None; }
             let (orig, swap, f) = self.weapon_target(e)?;
             if swap.is_none() && f.is_none() { return None; }
-        // the demo doesn't send values equal to the class baseline, so such a weapon's skin lives
-        // only in the baseline (entity index 0). Rewrite it if it's the same skin the player held
-        // in the clips. paint in the state changes as fields get replaced, so a new skin we
-        // already put in counts as "ours" too.
-            let baseline = e.index() == 0 && e.handle() == 0;
-            let mine = if baseline {
-                read_finish(e, ITEM_ATTRS).is_some_and(|c| self.held_paints.contains(&(orig, c.paint)) || f.is_some_and(|f| f.paint == c.paint))
-            } else {
-                self.is_mine(e)
-            };
-            if !mine { return None; }
+            if !self.is_mine(e) { return None; }
             if is_def {
-                if swap.is_some() && !baseline { self.orig_def.insert(e.handle(), orig); }
+                if swap.is_some() { self.orig_def.insert(e.handle(), orig); }
                 swap.map(FieldValue::Unsigned16)
             }
             else if is_model { swap.and_then(knife_model_hash).map(FieldValue::Unsigned64) }
@@ -764,11 +763,11 @@ impl Painter {
 
 // Writes a copy of the demo with swapped skins and what the recording needs (see Rewrite)
 pub fn rewrite_demo(input: String, output: String, r: Rewrite) -> Result<Rewritten, String> {
-    let Rewrite { steamid, ranges, plan, no_end, seeks, right_hand } = r;
+    let Rewrite { steamid, ranges, plan, no_end, seeks, right_hand, original, over } = r;
     let steamid: u64 = steamid.parse().map_err(|_| t!("invalid steamid"))?;
     big_stack(move || {
     // pass 1: which weapon instances the player actually held in the clips
-        let scan = if plan.is_some() { run_scan(&input, steamid, ranges)? } else { Scanner::default() };
+        let scan = if plan.is_some() { run_scan(original.as_ref().unwrap_or(&input), steamid, ranges)? } else { Scanner::default() };
         if let Some(dir) = std::path::Path::new(&output).parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
@@ -784,8 +783,8 @@ pub fn rewrite_demo(input: String, output: String, r: Rewrite) -> Result<Rewritt
             p.no_end = no_end;
             p.seeks = seeks;
             p.right_hand = right_hand;
+            p.over = over;
             p.weapon_ids = scan.weapon_ids;
-            p.held_paints = scan.held_paints;
         }
         writer.run().map_err(|e| e.to_string())?;
         let p = p.borrow();
@@ -796,6 +795,7 @@ pub fn rewrite_demo(input: String, output: String, r: Rewrite) -> Result<Rewritt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     const DEMO: &str = "C:/Program Files (x86)/Steam/steamapps/common/Counter-Strike Global Offensive/game/csgo/replays/1-400c4463-8b99-475b-b8c3-099dce1fa881-1-1.dem";
     const PLAYER: u64 = 76561199865595878;
@@ -1019,6 +1019,71 @@ mod tests {
         assert!(!drops_full_packet(&[], 130561));
     }
 
+    // Which knives every player had
+    #[derive(Default)]
+    struct Knives { seen: HashMap<u64, HashSet<u16>> }
+    impl Observer for Knives {
+        fn interests(&self) -> Interests {
+            Interests::TICK_END | Interests::ENTITY_STATE
+        }
+        fn on_tick_end(&mut self, ctx: &Context) -> ObserverResult {
+            if ctx.tick() % 1024 != 0 { return Ok(()); }
+            let ids: Vec<u64> = ctx.entities().iter().filter(|e| e.class().name() == "CCSPlayerController")
+                .filter_map(|e| if let Ok(FieldValue::Unsigned64(id)) = e.get_property("m_steamID") { Some(*id) } else { None }).filter(|id| *id > 0).collect();
+            for id in ids {
+                let Some(pi) = pawn_index(ctx, id) else { continue };
+                let Ok(pawn) = ctx.entities().get_by_index(pi as usize) else { continue };
+                for i in 0..16 {
+                    let Some(h) = prop_u32(pawn, &format!("m_pWeaponServices.m_hMyWeapons.{i:04}")) else { break };
+                    let Some(w) = weapon_at(ctx, h) else { continue };
+                    if is_knife(w.class().name()) { self.seen.entry(id).or_default().extend(prop_u32(w, ITEM_DEF).map(|d| d as u16)); }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    // One copy for two players: the second goes on top of the first, everyone else keeps their knives
+    #[test]
+    #[ignore]
+    fn two_players_in_one_copy() {
+        let knives = |p: String| big_stack(move || {
+            let mut parser = Parser::from_reader(BufReader::new(File::open(&p).unwrap())).map_err(|e| e.to_string())?;
+            let o = parser.register_observer::<Knives>();
+            parser.run_to_end().map_err(|e| e.to_string())?;
+            let v = std::mem::take(&mut o.borrow_mut().seen);
+            Ok(v)
+        }).unwrap();
+        let before = knives(DEMO.into());
+        let alone = |id: u64| std::thread::spawn(move || {
+            let out = std::env::temp_dir().join("fraglight_two_alone.dem").to_string_lossy().to_string();
+            let r = rewrite_demo(DEMO.into(), out.clone(), Rewrite { steamid: id.to_string(), no_end: true, ..Default::default() }).unwrap();
+            let _ = std::fs::remove_file(&out);
+            r
+        });
+        let other = *before.keys().filter(|id| **id != PLAYER).min().unwrap();
+        let alone = alone(other);
+        let tmp = |n: &str| std::env::temp_dir().join(n).to_string_lossy().to_string();
+        let (one, two) = (tmp("fraglight_two_1.dem"), tmp("fraglight_two_2.dem"));
+        let plan = |def| Some(Plan { knife: Some(KnifePlan { def, finish: Some(Finish { paint: 418, seed: 1, wear: 0.025 }) }), ..Default::default() });
+        let of = |id: u64, def| Rewrite { steamid: id.to_string(), ranges: vec![(0, u32::MAX)], plan: plan(def), no_end: true, original: Some(DEMO.into()), ..Default::default() };
+        let a = rewrite_demo(DEMO.into(), one.clone(), of(PLAYER, 508)).unwrap();
+        let b = rewrite_demo(one.clone(), two.clone(), Rewrite { over: a.over, ..of(other, 515) }).unwrap();
+        println!("{a:?} {b:?}");
+        let after = knives(two.clone());
+        let _ = (std::fs::remove_file(&one), std::fs::remove_file(&two));
+        assert_eq!(after[&PLAYER], HashSet::from([508]));
+        assert_eq!(after[&other], HashSet::from([515]));
+        for (id, k) in before.iter().filter(|(id, _)| **id != PLAYER && **id != other) {
+            assert_eq!(&after[id], k, "{id}");
+        }
+        // the second pass knows where the match ended, though that message is already gone
+        let alone = alone.join().unwrap();
+        println!("{alone:?}");
+        assert!(a.over.is_some());
+        assert_eq!((b.over, b.left), (alone.over, alone.left));
+    }
+
     // The phases of a match in a demo
     #[derive(Default)]
     struct Ending { phases: Vec<u32> }
@@ -1057,5 +1122,75 @@ mod tests {
         println!("{a:?} -> {b:?}");
         assert!(a.contains(&PHASE_OVER) && !b.contains(&PHASE_OVER));
         assert_eq!(a[..a.len() - 1], b[..]);
+    }
+
+    // (class, item, skin, model, subclass) of the weapons every player had, and what they held (tick, player, item)
+    type Had = HashMap<u64, BTreeSet<(String, u16, Option<u32>, u64, u32)>>;
+    #[derive(Default)]
+    struct Weapons { had: Had, held: Vec<(u32, u64, u16)> }
+    impl Observer for Weapons {
+        fn interests(&self) -> Interests {
+            Interests::TICK_END | Interests::ENTITY_STATE
+        }
+        fn on_tick_end(&mut self, ctx: &Context) -> ObserverResult {
+            if ctx.tick() % 32 != 0 { return Ok(()); }
+            let ids: Vec<u64> = ctx.entities().iter().filter(|e| e.class().name() == "CCSPlayerController")
+                .filter_map(|e| if let Ok(FieldValue::Unsigned64(id)) = e.get_property("m_steamID") { Some(*id) } else { None }).filter(|id| *id > 0).collect();
+            for id in ids {
+                let Some(pawn) = pawn_index(ctx, id).and_then(|i| ctx.entities().get_by_index(i as usize).ok()) else { continue };
+                if let Some(i) = prop_u32(pawn, "m_pWeaponServices.m_hActiveWeapon").and_then(|h| weapon_at(ctx, h)).and_then(item_of) { self.held.push((ctx.tick(), id, i.def)); }
+                for i in 0..16 {
+                    let Some(h) = prop_u32(pawn, &format!("m_pWeaponServices.m_hMyWeapons.{i:04}")) else { break };
+                    let Some(w) = weapon_at(ctx, h) else { continue };
+                    let Some(item) = item_of(w) else { continue };
+                    let model = match w.get_property(MODEL_FIELD) { Ok(FieldValue::Unsigned64(m)) => *m, _ => 0 };
+                    self.had.entry(id).or_default().insert((item.class, item.def, item.finish.map(|f| f.paint), model, prop_u32(w, SUBCLASS_FIELD).unwrap_or(0)));
+                }
+            }
+            Ok(())
+        }
+    }
+    fn weapons(p: String) -> Weapons {
+        big_stack(move || {
+            let mut parser = Parser::from_reader(BufReader::new(File::open(&p).unwrap())).map_err(|e| e.to_string())?;
+            let o = parser.register_observer::<Weapons>();
+            parser.run_to_end().map_err(|e| e.to_string())?;
+            let w = std::mem::take(&mut *o.borrow_mut());
+            Ok(w)
+        }).unwrap()
+    }
+
+    // The first player is dead while the second one's new knife takes the place of a weapon the first had,
+    // and the second one's knife is what the class of knives starts with. CLIPFORGE_TEST_SECOND=<steamid>
+    #[test]
+    #[ignore]
+    fn a_new_knife_goes_only_to_its_player() {
+        const TWO: &str = "C:/Program Files (x86)/Steam/steamapps/common/Counter-Strike Global Offensive/game/csgo/replays/1-f38e0bb4-a475-4806-a3a9-8770e3d7cc4e-1-1.dem";
+        let second: u64 = std::env::var("CLIPFORGE_TEST_SECOND").expect("SteamID of the second player").parse().unwrap();
+        let before = std::thread::spawn(|| weapons(TWO.into()));
+        let runs = [PLAYER, second].map(|id| std::thread::spawn(move || {
+            let out = std::env::temp_dir().join(format!("fraglight_own_{id}.dem")).to_string_lossy().to_string();
+            let f = |paint| Finish { paint, seed: 1, wear: 0.0 };
+            let plan = Plan { knife: Some(KnifePlan { def: 507, finish: Some(f(568)) }), weapons: [("7".into(), f(302))].into(), ..Default::default() };
+            rewrite_demo(TWO.into(), out.clone(), Rewrite { steamid: id.to_string(), ranges: vec![(0, u32::MAX)], plan: Some(plan), ..Default::default() }).unwrap();
+            let w = weapons(out.clone());
+            let _ = std::fs::remove_file(&out);
+            (id, w)
+        }));
+        let before = before.join().unwrap();
+        if let Ok(id) = std::env::var("CLIPFORGE_TEST_HELD") {
+            let id: u64 = id.parse().unwrap();
+            println!("knife in hands: {:?}", before.held.iter().filter(|h| h.1 == id && h.2 >= 500).map(|h| h.0).collect::<Vec<_>>());
+        }
+        let knives = |h: &Had, id: u64| h[&id].iter().filter(|w| is_knife(&w.0)).cloned().collect::<Vec<_>>();
+        for (id, after) in runs.map(|r| r.join().unwrap()) {
+            let new = ("CKnife".to_string(), 507, Some(568), knife_model_hash(507).unwrap(), subclass_token(507).unwrap());
+            assert_eq!(knives(&after.had, id), [new]);
+            let ak: BTreeSet<_> = after.had[&id].iter().filter(|w| w.1 == 7).map(|w| w.2).collect();
+            assert_eq!(ak, BTreeSet::from([Some(302)]));
+            for other in before.had.keys().filter(|o| **o != id) {
+                assert_eq!(knives(&after.had, *other), knives(&before.had, *other), "{other}");
+            }
+        }
     }
 }

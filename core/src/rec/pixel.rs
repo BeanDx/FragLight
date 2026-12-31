@@ -499,6 +499,12 @@ fn cfg_dirs() -> Vec<PathBuf> {
     fs::read_dir(root).map(|rd| rd.flatten().map(|e| e.path().join("730").join("local").join("cfg")).filter(|d| d.is_dir()).collect()).unwrap_or_default()
 }
 
+/// How the game places its HUD, from the settings of the account that played last
+pub fn hud_box() -> crate::hud::HudBox {
+    let last = cfg_dirs().into_iter().map(|d| d.join("cs2_machine_convars.vcfg")).filter_map(|p| Some((fs::metadata(&p).ok()?.modified().ok()?, p))).max();
+    last.and_then(|(_, p)| fs::read_to_string(p).ok()).map(|s| crate::hud::HudBox::read(&s)).unwrap_or_default()
+}
+
 const KEEP: &str = "fraglight";
 
 fn keep_in(dir: &Path) {

@@ -319,6 +319,7 @@ impl Plan<'_> {
     /// One pass, in the game that is running or in a new one. A game that hangs is started again
     fn recorded(&mut self, game: &mut Option<Game>, pool: &rayon::ThreadPool, picture: bool, on: &(dyn Fn(u64) + Sync), note: Note) -> Result<(), String> {
         let mut tries = 0;
+        if let Some(g) = game.take_if(|g| g.full()) { g.quit(false); }
         loop {
             stopped()?;
             on(0);

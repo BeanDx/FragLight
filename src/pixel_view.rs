@@ -583,8 +583,7 @@ impl canvas::Program<Msg> for Pair {
             if x1 - x0 < 0.5 {
                 return;
             }
-            // only the outer corners are round. The image shader of iced 0.14 takes the corners mirrored
-            // (left ↔ right, top ↔ bottom), hence the swap
+            // only the outer corners are round; mirrored, see `round_top`
             let (r, l) = (if x0 <= 0.0 { RADIUS } else { 0.0 }, if x1 >= b.width { RADIUS } else { 0.0 });
             let radius = iced::border::Radius { top_left: l, bottom_left: l, top_right: r, bottom_right: r };
             let img = iced::advanced::image::Image { border_radius: radius, ..iced::advanced::image::Image::new(h.clone()) };
