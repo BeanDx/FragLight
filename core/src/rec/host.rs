@@ -5,6 +5,10 @@ use std::sync::Arc;
 pub enum Ev {
     /// 0..100
     Progress(f32),
+    /// the steps ahead; comes again when they are known better
+    Plan(super::steps::Plan),
+    /// a step is at this clip, and how much of the clip is through (1: all of it)
+    Step(super::steps::StepId, usize, f32),
     Warning(String),
     Error(String),
     Done(String),

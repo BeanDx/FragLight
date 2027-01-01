@@ -2,10 +2,11 @@
 // (asks too), background prep (HLAE, ffmpeg, ReShade, skins) and recording (core::job → rec::render).
 // Recording progress comes as rec::host::Ev events into a queue that the window drains on a timer.
 use crate::{App, H, Msg, blocking, ca, col, fade, white};
-use crate::{ACC, DIM, LINE, LINE_HI, MONO, MONO_B, TEXT, UI_M};
+use crate::{ACC, DIM, LINE, LINE_HI, MONO, TEXT, UI_M};
 use clipforge_core::job::{self, Input, Issue};
 use clipforge_core::rec::host::{Ev, Sink};
 use clipforge_core::rec::overlay::OverlayState;
+use clipforge_core::rec::steps::{Parts, Plan, Steps};
 use clipforge_core::rec::toast::ToastData;
 use iced::widget::{column, container, mouse_area, row, space, text};
 use iced::{Background, Border, Color, Element, Length, Task, mouse};
@@ -64,6 +65,8 @@ pub struct RenderUi {
     checking: bool,
     pub(crate) stage: String,
     pub(crate) progress: f32,
+    /// what the render is doing; stays after its end
+    pub(crate) steps: Option<Steps>,
     pub(crate) error: Option<String>,
     warning: Option<String>,
     ask: Option<Ask>,
@@ -71,6 +74,18 @@ pub struct RenderUi {
     pub(crate) download: Option<(String, f64, f64)>,
     done: Option<ToastData>,
     stop: Arc<AtomicBool>,
+}
+
+impl RenderUi {
+    pub(crate) fn stop_asked(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    fn end_steps(&mut self, ok: bool) {
+        if let Some(s) = &mut self.steps {
+            s.end(ok, std::time::Instant::now());
+        }
+    }
 }
 
 impl App {
@@ -156,11 +171,22 @@ impl App {
                         REv::Started(Ok(())) => r.stage = String::new(),
                         REv::Started(Err(e)) | REv::Ev(Ev::Error(e)) => {
                             r.running = false;
+                            r.end_steps(false);
                             r.stage.clear();
                             r.overlay = None;
                             r.error = Some(e);
                         }
                         REv::Ev(Ev::Progress(p)) => r.progress = p,
+                        REv::Ev(Ev::Plan(p)) => {
+                            if let Some(s) = &mut r.steps {
+                                s.replan(p);
+                            }
+                        }
+                        REv::Ev(Ev::Step(id, clip, part)) => {
+                            if let Some(s) = &mut r.steps {
+                                s.step(id, clip, part, self.now);
+                            }
+                        }
                         REv::Ev(Ev::Warning(w)) => r.warning = Some(w),
                         REv::Ev(Ev::Done(_)) => {
                             std::thread::spawn(|| {
@@ -168,6 +194,7 @@ impl App {
                                 clipforge_core::badges::global_renders_hit();
                             });
                             r.running = false;
+                            r.end_steps(true);
                             r.progress = 100.0;
                             r.stage.clear();
                             r.overlay = None;
@@ -204,6 +231,7 @@ impl App {
         r.ask = None;
         r.download = None;
         r.progress = 0.0;
+        r.steps = Some(Steps::new(Plan::new(vec![], Parts::default()), std::time::Instant::now()));
         r.stage = t!("preparing...").into();
         r.stop = Arc::new(AtomicBool::new(false));
         if let Ok(mut q) = QUEUE.lock() {
@@ -266,25 +294,10 @@ impl App {
         }
 
         if r.running {
-            let label = if !r.stage.is_empty() {
-                r.stage.clone()
-            } else if let Some((what, got, total)) = &r.download {
-                if *total > 0.0 { t!("downloading {what}: {got} / {total} MB", what, got = format!("{got:.1}"), total = format!("{total:.1}")) } else { t!("downloading {what}: {got} MB", what, got = format!("{got:.1}")) }
-            } else {
-                match &r.overlay {
-                    Some(o) if o.phase == "load" => t!("The game is starting, the demo is loading. {key} will work once it plays", key = o.key),
-                    Some(o) if o.phase == "wait" => t!("The demo is loaded: press {key} in game to start recording", key = o.key),
-                    Some(o) if o.phase == "rec" => t!("Recording: clip {i} of {n} · {p}%", i = o.clip, n = o.total, p = format!("{:.0}", o.pct)),
-                    Some(_) => t!("Recording done, assembling the video...").into(),
-                    None => t!("Assembling the video...").into(),
-                }
-            };
-            c = c.push(column![
-                row![text(label).size(14).color(col(TEXT)), space::horizontal(), text(format!("{:.0}%", r.progress)).font(MONO_B).size(13).color(col(ACC))].align_y(iced::Alignment::Center),
-                bar(r.progress / 100.0),
-                row![space::horizontal(), self.rbtn(HV_STOP, t!("Stop"), false, Msg::Render(RMsg::Stop))],
-            ]
-            .spacing(10));
+            if let Some(s) = &r.steps {
+                let stop = self.rbtn(HV_STOP, t!("Stop"), false, Msg::Render(RMsg::Stop));
+                c = c.push(crate::render_steps::frame(column![self.steps_head(s, stop), bar(s.percent() / 100.0), self.steps_list(s)].spacing(16)));
+            }
         } else if let Some(ask) = &r.ask {
             let (t, yes) = match ask {
                 Ask::Warnings(w, _) => (w.join("\n\n"), t!("Start anyway")),
@@ -353,6 +366,9 @@ impl App {
                 border: Border { color: ca(0x5ee6a8, 0.4), width: 1.0, radius: 12.0.into() },
                 ..Default::default()
             }));
+        }
+        if let (false, Some(s)) = (r.running, &r.steps) {
+            c = c.push(self.steps_over(s));
         }
         c.into()
     }

@@ -8,7 +8,6 @@
 // the resolution is restored on next launch (same idea as the CS2 video settings in reshade.rs).
 use std::{fs, path::PathBuf};
 
-use serde::Serialize;
 
 use windows_sys::Win32::Graphics::Gdi::{
     ChangeDisplaySettingsExW, EnumDisplaySettingsW, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DM_PELSHEIGHT, DM_PELSWIDTH,
@@ -89,14 +88,19 @@ pub fn restore() {
 
 // For the Mega quality panel: current screen, what it would switch to for a width×height game window
 // (already the doubled frame), and whose GPU it is, since that decides where VSR / DSR is enabled
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct UltraCheck {
-    screen: Option<(u32, u32)>,
-    mode: Option<(u32, u32)>,
-    fits_now: bool,
-    vendor: &'static str, // "amd" | "nvidia" | "intel" | "other"
-    gpu: Option<String>,
+    pub screen: Option<(u32, u32)>,
+    pub mode: Option<(u32, u32)>,
+    /// the biggest mode above the current screen, if there is one: VSR / DSR is on
+    pub biggest: Option<(u32, u32)>,
+    pub fits_now: bool,
+    pub vendor: &'static str, // "amd" | "nvidia" | "intel" | "other"
+    pub gpu: Option<String>,
+}
+
+fn biggest(modes: &[(u32, u32)], (sw, sh): (u32, u32)) -> Option<(u32, u32)> {
+    modes.iter().copied().filter(|m| m.0 > sw && m.1 > sh).max_by_key(|&(a, b)| a as u64 * b as u64)
 }
 
 fn vendor_of(name: &str) -> &'static str {
@@ -114,18 +118,17 @@ fn main_gpu(names: &[String]) -> Option<String> {
 }
 
 pub fn ultra_check(width: u32, height: u32) -> UltraCheck {
-    (move || {
-        let screen = current();
-        let fits_now = screen.is_some_and(|c| fits(c, width, height));
-        let gpu = main_gpu(&crate::rec::preflight::gpu_names());
-        UltraCheck {
-            screen,
-            mode: if fits_now { None } else { pick(&modes(), width, height) },
-            fits_now,
-            vendor: gpu.as_deref().map_or("other", vendor_of),
-            gpu,
-        }
-    })()
+    let (screen, modes) = (current(), modes());
+    let fits_now = screen.is_some_and(|c| fits(c, width, height));
+    let gpu = main_gpu(&crate::rec::preflight::gpu_names());
+    UltraCheck {
+        screen,
+        mode: if fits_now { None } else { pick(&modes, width, height) },
+        biggest: screen.and_then(|s| biggest(&modes, s)),
+        fits_now,
+        vendor: gpu.as_deref().map_or("other", vendor_of),
+        gpu,
+    }
 }
 
 #[cfg(test)]
@@ -158,5 +161,9 @@ mod tests {
         assert_eq!(pick(&m, 3840, 2160), Some((5120, 2880)));
         // without VSR only the native mode
         assert_eq!(pick(&[(1920, 1080)], 2560, 1920), None);
+        // DSR up to 4x is on, and still too small for 1080p doubled in a window
+        let m = [(1920, 1080), (1280, 1440), (2880, 1620), (3840, 2160)];
+        assert_eq!((pick(&m, 3840, 2160), biggest(&m, (1920, 1080))), (None, Some((3840, 2160))));
+        assert_eq!(biggest(&[(1920, 1080), (1280, 1440)], (1920, 1080)), None);
     }
 }

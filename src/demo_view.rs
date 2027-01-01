@@ -73,6 +73,8 @@ pub enum DMsg {
     ReelClear,
     /// a moment of this demo was dragged from one place of the reel to another
     Move(String, usize, usize),
+    /// the cross of a moment of this demo in the reel, by its place there
+    Drop(String, usize),
     /// all moments go in the order of the match again
     ByMatch,
 }
@@ -256,6 +258,24 @@ impl DemoUi {
                 *e = x;
             }
         }
+        true
+    }
+
+    /// Takes a moment out of the video by its place among the moments of its demo, whoever's it is.
+    /// True if the saved reel has changed
+    fn drop_moment(&mut self, demo: &str, i: usize) -> bool {
+        if self.opening.is_none() && self.current_path().is_some_and(|p| p.eq_ignore_ascii_case(demo)) {
+            let Some(c) = self.mine().get(i).map(|c| (c.steamid.clone(), c.round)) else { return false };
+            if let Some(r) = self.picked.get_mut(&c.0) {
+                r.remove(&c.1);
+            }
+            self.order.retain(|o| *o != c);
+            self.auto = None;
+            self.touched = true;
+            return false;
+        }
+        let Some(at) = self.reel.iter().enumerate().filter(|(_, e)| e.demo == demo).nth(i).map(|x| x.0) else { return false };
+        self.reel.remove(at);
         true
     }
 
@@ -557,6 +577,11 @@ impl App {
                     let _ = reel::save(&self.demo.reel);
                 }
             }
+            DMsg::Drop(demo, i) => {
+                if self.demo.drop_moment(&demo, i) {
+                    let _ = reel::save(&self.demo.reel);
+                }
+            }
             DMsg::ByMatch => {
                 let d = &mut self.demo;
                 let mut demos: Vec<String> = d.reel.iter().map(|e| e.demo.clone()).collect();
@@ -584,7 +609,7 @@ impl App {
         let d = &self.demo;
         let loaded = d.opening.is_none() && d.parsed.is_some();
         let step = self.wz_step();
-        let mut page = column![self.rise(self.steps_bar(), self.enter(0.0))].spacing(18).max_width(1260);
+        let mut page = column![].spacing(crate::stick::GAP);
         match step {
             0 => {
                 page = page.push(self.rise(self.file_card(), self.enter(0.03)));
@@ -611,6 +636,8 @@ impl App {
             i => page = page.push(self.rise(self.step_todo(i), self.enter(0.04))),
         }
         // room at the bottom for the Back / Next bar
+        let bar = container(self.rise(self.steps_bar(), self.enter(0.0))).id(crate::hud_view::BAR_ID);
+        let page = container(crate::stick::stick(bar, page)).max_width(1260);
         container(page).padding(Padding { top: 48.0, bottom: 110.0, left: 40.0, right: 40.0 }).center_x(Length::Fill).into()
     }
 
@@ -1220,12 +1247,13 @@ impl App {
                 let (kc, key) = (kind_color(&c.kind), format!("{} {}", c.steamid, c.round));
                 let what = row![text(format!("R{:02}", c.round)).font(MONO).size(11).color(col(DIM)), text(lead).font(MONO_B).size(11).color(kc)].spacing(7);
                 let who = text(player).font(UI_M).size(12.5).color(col(TEXT)).wrapping(text::Wrapping::None);
-                tiles.push((key, container(column![what, who].spacing(3)).padding([6, 10]).max_width(170).clip(true).into()));
+                tiles.push((key, container(column![what, who].spacing(3)).padding(Padding { top: 6.0, bottom: 6.0, left: 10.0, right: 4.0 }).max_width(170).clip(true).into()));
             }
             let tags: Element<'static, Msg> = if empty {
                 text(t!("nothing picked")).font(MONO).size(11.5).color(col(DIM)).into()
             } else {
-                crate::reorder::reorder(tiles, move |from, to| Msg::Demo(DMsg::Move(demo.clone(), from, to))).into()
+                let gone = demo.clone();
+                crate::reorder::reorder(tiles, move |from, to| Msg::Demo(DMsg::Move(demo.clone(), from, to)), move |i| Msg::Demo(DMsg::Drop(gone.clone(), i))).into()
             };
             let stripe = container(Space::new()).width(3).height(Length::Fill).style(move |_| container::Style {
                 background: Some(Background::Color(tint)),
@@ -1499,6 +1527,15 @@ mod tests {
         d.reel = vec![e("b.dem", 1), e("c.dem", 2), e("b.dem", 4)];
         swap(&mut d, "b.dem", 0, 1);
         assert_eq!(d.reel.iter().map(|e| (e.demo.as_str(), e.clip.round)).collect::<Vec<_>>(), [("b.dem", 4), ("c.dem", 2), ("b.dem", 1)]);
+
+        // taken out by the cross: a moment of a player who isn't chosen now, then one of another demo
+        d.show_player("me".into(), &[]);
+        assert_eq!(rounds(&d)[3..], [3, 5, 7, 9]);
+        assert!(!d.drop_moment("a.dem", 1));
+        assert_eq!(rounds(&d)[3..], [3, 7, 9]);
+        assert!(d.drop_moment("b.dem", 1));
+        assert_eq!(d.reel.iter().map(|e| (e.demo.as_str(), e.clip.round)).collect::<Vec<_>>(), [("b.dem", 4), ("c.dem", 2)]);
+        assert!(!d.drop_moment("b.dem", 5) && d.reel.len() == 2);
     }
 
     /// Takes a moment of the reel with the mouse and carries it to another place.
@@ -1540,7 +1577,7 @@ mod tests {
             }
             cache = Some(ui.into_cache());
             for m in msgs {
-                if let Msg::Demo(m @ DMsg::Move(..)) = m {
+                if let Msg::Demo(m @ (DMsg::Move(..) | DMsg::Drop(..))) = m {
                     drop(app.demo_update(m));
                 }
             }
@@ -1573,6 +1610,17 @@ mod tests {
         go(&mut app, right, left);
         assert_eq!(rounds(&app), first);
         assert!(app.demo.order.is_empty());
+        // the crosses, by the shape of the cursor again: the first moment goes, and at last a lone one too
+        for left in (0..first.len()).rev() {
+            // the hint about dragging is gone with the last but one, so the lone tile is higher
+            let y = if left == 0 { y - 40.0 } else { y };
+            let x = (300..w).step_by(5).map(|x| x as f32).find(|x| frame(&mut app, Point::new(*x, y), None, false) == mouse::Interaction::Pointer).expect("a cross") + 8.0;
+            for _ in 0..8 { frame(&mut app, Point::new(x, y), None, true); }
+            frame(&mut app, Point::new(x, y), Some(true), true);
+            frame(&mut app, Point::new(x, y), Some(false), true);
+            for _ in 0..30 { frame(&mut app, Point::new(x, y), None, true); }
+            assert_eq!(rounds(&app), first[first.len() - left..]);
+        }
     }
 
     #[test]

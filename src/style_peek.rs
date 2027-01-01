@@ -2,6 +2,8 @@
 // play in the card of a switch while the mouse is on it.
 // The pictures are JPEG frames in a row (assets/styles.mjpg), every style on the same moment. Only the frame
 // that is on screen is unpacked, and nothing runs while the mouse is somewhere else.
+// The switches of the light have previews of the same kind (assets/light.mjpg): a line goes over the picture, on its left
+// is what was there before.
 use crate::csgo_view::STYLES;
 use crate::pixel_view::split_frames;
 use crate::{ACC, App, DIM, LINE_HI, Msg, UI, UI_M, blocking, ca, col, fade};
@@ -25,6 +27,14 @@ static FRAMES: LazyLock<Vec<Range<usize>>> = LazyLock::new(|| split_frames(DATA)
 const COUNT: [usize; STYLES.len()] = [71, 71, 50, 56, 51, 58];
 
 const PIC: Size = Size::new(400.0, 224.0);
+
+static LIGHT: &[u8] = include_bytes!("../assets/light.mjpg");
+static LIGHT_FRAMES: LazyLock<Vec<Range<usize>>> = LazyLock::new(|| split_frames(LIGHT));
+const LIGHT_COUNT: [usize; 2] = [124, 120];
+const LIGHT_PIC: Size = Size::new(480.0, 270.0);
+/// Numbers of their previews, after the ones of the styles
+pub(crate) const REAL_LIGHT: usize = COUNT.len() + 1;
+pub(crate) const AFTER_RAIN: usize = COUNT.len() + 2;
 const PAD: f32 = 8.0;
 /// Distance to the button
 const GAP: f32 = 10.0;
@@ -51,6 +61,8 @@ fn place(at: Point, height: f32, size: Size, words: f32, window: Size) -> Rectan
 pub enum PeekMsg {
     /// the mouse came to a button (0 is "different ones") or left them
     Over(Option<usize>),
+    /// the mouse left this one
+    Left(usize),
     /// the mouse came to the card of a switch (its number and transition) or left it
     Card(usize, Option<Style>),
     Tick(Instant),
@@ -72,6 +84,8 @@ pub struct Peek {
 fn frames(button: usize) -> (usize, usize) {
     match button {
         0 => (0, COUNT.iter().sum()),
+        REAL_LIGHT => (COUNT.iter().sum(), LIGHT_COUNT[0]),
+        AFTER_RAIN => (COUNT.iter().sum::<usize>() + LIGHT_COUNT[0], LIGHT_COUNT[1]),
         i => (COUNT[..i - 1].iter().sum(), COUNT[i - 1]),
     }
 }
@@ -85,13 +99,22 @@ pub(crate) fn button(s: Style) -> usize {
 static STILLS: LazyLock<Vec<Option<Handle>>> = LazyLock::new(|| (1..=COUNT.len()).map(|i| decode(frames(i).0 + frames(i).1 * 42 / 100)).collect());
 
 fn decode(k: usize) -> Option<Handle> {
-    let img = image::load_from_memory_with_format(&DATA[FRAMES.get(k)?.clone()], image::ImageFormat::Jpeg).ok()?.into_rgba8();
+    let jpeg = match FRAMES.get(k) {
+        Some(r) => &DATA[r.clone()],
+        None => &LIGHT[LIGHT_FRAMES.get(k - FRAMES.len())?.clone()],
+    };
+    let img = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()?.into_rgba8();
     Some(Handle::from_rgba(img.width(), img.height(), img.into_raw()))
 }
 
 impl App {
     pub(crate) fn peek_sub(&self) -> Option<Subscription<Msg>> {
-        (self.cg.peek.over.is_some() && self.focused && self.tab == crate::tab::CSGO).then(|| iced::time::every(TICK).map(|t| Msg::Peek(PeekMsg::Tick(t))))
+        let here = match self.cg.peek.over {
+            Some((REAL_LIGHT | AFTER_RAIN, _)) => self.tab == crate::tab::DEMO,
+            Some(_) => self.tab == crate::tab::CSGO,
+            None => false,
+        };
+        (here && self.focused).then(|| iced::time::every(TICK).map(|t| Msg::Peek(PeekMsg::Tick(t))))
     }
 
     pub(crate) fn peek_update(&mut self, m: PeekMsg) -> Task<Msg> {
@@ -99,6 +122,10 @@ impl App {
         let now = match m {
             // the buttons may notice later that the mouse has gone to a card
             PeekMsg::Over(None) if p.card.is_some() => return Task::none(),
+            PeekMsg::Left(i) => {
+                p.over = p.over.filter(|o| o.0 != i);
+                return Task::none();
+            }
             PeekMsg::Over(i) => {
                 let now = Instant::now();
                 p.over = i.map(|i| (i, now));
@@ -139,7 +166,13 @@ impl App {
 
     /// The buttons with the preview over them. `names`: name and one line about every button
     pub(crate) fn peek<'a>(&self, buttons: impl Into<Element<'a, Msg>>, names: Vec<(&'static str, &'static str)>) -> Element<'a, Msg> {
-        Element::new(Peeking { buttons: buttons.into(), names, shots: Shots::Moving(self.cg.peek.shot.clone()) })
+        Element::new(Peeking { buttons: buttons.into(), names, shots: Shots::Moving(self.cg.peek.shot.clone()), ids: None, size: PIC })
+    }
+
+    /// The same over other things: every child of `buttons` with the number of its preview, if it has one
+    pub(crate) fn peek_over<'a>(&self, buttons: impl Into<Element<'a, Msg>>, all: Vec<Option<(usize, &'static str, &'static str)>>) -> Element<'a, Msg> {
+        let names = all.iter().map(|a| a.map_or(("", ""), |a| (a.1, a.2))).collect();
+        Element::new(Peeking { buttons: buttons.into(), names, shots: Shots::Moving(self.cg.peek.shot.clone()), ids: Some(all.iter().map(|a| a.map(|a| a.0)).collect()), size: LIGHT_PIC })
     }
 
     /// What the card of a switch shows: its transition in motion while the mouse is on it
@@ -157,20 +190,30 @@ impl App {
 
 /// The same preview with a still picture for every button
 pub(crate) fn stills<'a>(buttons: impl Into<Element<'a, Msg>>, names: Vec<(&'static str, &'static str)>, pics: Vec<Handle>, size: Size) -> Element<'a, Msg> {
-    Element::new(Peeking { buttons: buttons.into(), names, shots: Shots::Still(pics, size) })
+    Element::new(Peeking { buttons: buttons.into(), names, shots: Shots::Still(pics), ids: None, size })
 }
 
 enum Shots {
     /// the frame of the transitions that is on screen now
     Moving(Option<(usize, Handle)>),
-    /// a picture for every button, and the size to show it in
-    Still(Vec<Handle>, Size),
+    /// a picture for every button
+    Still(Vec<Handle>),
 }
 
 struct Peeking<'a> {
     buttons: Element<'a, Msg>,
     names: Vec<(&'static str, &'static str)>,
     shots: Shots,
+    /// numbers of the previews when they aren't simply the places of the buttons
+    ids: Option<Vec<Option<usize>>>,
+    /// of a picture
+    size: Size,
+}
+
+impl Peeking<'_> {
+    fn id(&self, button: usize) -> Option<usize> {
+        self.ids.as_ref().map_or(Some(button), |i| i.get(button).copied().flatten())
+    }
 }
 
 /// Where the preview is; it moves on its own, so a quick mouse never makes it jump
@@ -234,17 +277,18 @@ impl Widget<Msg, Theme, Renderer> for Peeking<'_> {
     fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Msg>, viewport: &Rectangle) {
         self.buttons.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
         let s = tree.state.downcast_mut::<State>();
-        let over = cursor.position_over(*viewport).and_then(|p| layout.children().position(|b| b.bounds().contains(p)));
+        let over = cursor.position_over(*viewport).and_then(|p| layout.children().position(|b| b.bounds().contains(p))).filter(|b| self.id(*b).is_some());
         // the gap between two buttons doesn't close the preview
         let between = over.is_none() && s.over.is_some() && cursor.is_over(layout.bounds()) && {
             let b = layout.children().nth(s.last).map(|b| b.bounds().expand(9.0));
             b.is_some_and(|b| cursor.is_over(b))
         };
         if over != s.over && !between {
-            s.over = over;
+            let old = std::mem::replace(&mut s.over, over);
             s.last = over.unwrap_or(s.last);
             if matches!(self.shots, Shots::Moving(_)) {
-                shell.publish(Msg::Peek(PeekMsg::Over(over)));
+                let left = old.filter(|_| over.is_none() && self.ids.is_some()).and_then(|b| self.id(b));
+                shell.publish(Msg::Peek(left.map_or(PeekMsg::Over(over.and_then(|b| self.id(b))), PeekMsg::Left)));
             }
             shell.request_redraw();
         }
@@ -266,14 +310,19 @@ impl Widget<Msg, Theme, Renderer> for Peeking<'_> {
         if s.alpha <= 0.0 {
             return None;
         }
-        let (pic, size, part) = match &self.shots {
+        let (pic, part) = match &self.shots {
             Shots::Moving(shot) => {
                 let (k, pic) = shot.as_ref()?;
-                let (first, n) = frames(s.last);
+                let (first, n) = frames(self.id(s.last)?);
+                let mine = (first..first + n).contains(k);
+                // another one on the same page has its own picture
+                if self.ids.is_some() && !mine {
+                    return None;
+                }
                 // while the first picture of the next style is unpacked the one of the last is still there
-                (pic, PIC, Some((*k >= first && *k < first + n).then(|| (k - first + 1) as f32 / n as f32).unwrap_or(0.0)))
+                (pic, Some(if mine { (k - first + 1) as f32 / n as f32 } else { 0.0 }))
             }
-            Shots::Still(pics, size) => (pics.get(s.last)?, *size, None),
+            Shots::Still(pics) => (pics.get(s.last)?, None),
         };
         let height = layout.children().nth(s.last).map_or(0.0, |b| b.bounds().height);
         Some(overlay::Element::new(Box::new(Panel {
@@ -282,7 +331,7 @@ impl Widget<Msg, Theme, Renderer> for Peeking<'_> {
             alpha: s.alpha,
             name: *self.names.get(s.last)?,
             part,
-            size,
+            size: self.size,
             pic: pic.clone(),
         })))
     }
@@ -369,7 +418,83 @@ mod tests {
         for i in 1..=n {
             assert_eq!(size(decode(frames(i).0).unwrap()), (PIC.width as u32, PIC.height as u32));
         }
-        assert!(decode(FRAMES.len()).is_none());
+        assert!(decode(FRAMES.len() + LIGHT_FRAMES.len()).is_none());
+    }
+
+    #[test]
+    fn the_light_has_its_frames() {
+        assert_eq!(LIGHT_FRAMES.len(), LIGHT_COUNT.iter().sum::<usize>());
+        for i in [REAL_LIGHT, AFTER_RAIN] {
+            let (from, n) = frames(i);
+            for k in [from, from + n - 1] {
+                let Some(Handle::Rgba { width, height, .. }) = decode(k) else { panic!("{i}: no frame {k}") };
+                assert_eq!((width, height), (LIGHT_PIC.width as u32, LIGHT_PIC.height as u32));
+            }
+        }
+        assert!(decode(frames(AFTER_RAIN).0 + LIGHT_COUNT[1]).is_none());
+    }
+
+    /// The card of the new light plays its preview and brings the switch of the rain, which has its own.
+    /// CLIPFORGE_LOOK=<folder> also saves pictures
+    #[test]
+    fn the_light_shows_itself_before_it_is_picked() {
+        use crate::studio::{CMsg, FxFlag};
+        use iced::advanced::renderer::{Headless, Style as Ink};
+        use iced_runtime::user_interface::{Cache, UserInterface};
+        let out = std::env::var("CLIPFORGE_LOOK").ok();
+        if out.is_some() {
+            clipforge_core::i18n::set(clipforge_core::i18n::Lang::Ru);
+        }
+        let mut app = App::new().0;
+        app.clip = Default::default();
+        for f in crate::FONTS {
+            iced::advanced::graphics::text::font_system().write().unwrap().load_font(std::borrow::Cow::Borrowed(f));
+        }
+        let mut r = iced::futures::executor::block_on(<Renderer as Headless>::new(crate::UI, 14.0.into(), Some("tiny-skia"))).unwrap();
+        let (w, h) = (1200u32, 900u32);
+        let size = Size::new(w as f32, h as f32);
+        for (light, want, name) in [(false, REAL_LIGHT, "light"), (true, AFTER_RAIN, "rain")] {
+            app.clip.fx.light = light;
+            let _ = app.effects_step();
+            app.now += Duration::from_secs(3);
+            app.cg.peek.shot = None;
+            let mut ui = UserInterface::build(app.effects_step(), size, Cache::new(), &mut r);
+            let (mut over, mut left, mut pick, mut rain) = (None, false, false, false);
+            for y in (6..h).step_by(12) {
+                for x in (6..w).step_by(24) {
+                    let at = Point::new(x as f32, y as f32);
+                    let mut got = Vec::new();
+                    for e in [mouse::Event::CursorMoved { position: at }, mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)] {
+                        ui.update(&[Event::Mouse(e)], mouse::Cursor::Available(at), &mut r, &mut iced::advanced::clipboard::Null, &mut got);
+                    }
+                    for m in got {
+                        match m {
+                            Msg::Peek(PeekMsg::Over(Some(i))) if i == want => drop(over.get_or_insert(at)),
+                            Msg::Peek(PeekMsg::Left(i)) if i == want => left = true,
+                            Msg::Clip(CMsg::Gfx("light")) => pick = true,
+                            Msg::Clip(CMsg::Fx(FxFlag::Rain, _)) => rain = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            drop(ui);
+            let at = over.unwrap_or_else(|| panic!("{name}: no preview"));
+            assert!(left && pick && rain == light, "{name}: left {left}, pick {pick}, rain {rain}");
+            app.peek_shot(frames(want).0 + 40);
+            let mut ui = UserInterface::build(app.effects_step(), size, Cache::new(), &mut r);
+            let mut now = Instant::now();
+            for _ in 0..60 {
+                now += Duration::from_millis(16);
+                let ev = [Event::Mouse(mouse::Event::CursorMoved { position: at }), Event::Window(window::Event::RedrawRequested(now))];
+                ui.update(&ev, mouse::Cursor::Available(at), &mut r, &mut iced::advanced::clipboard::Null, &mut Vec::new());
+            }
+            ui.draw(&mut r, &Theme::Dark, &Ink { text_color: col(crate::TEXT) }, mouse::Cursor::Available(at));
+            let px = r.screenshot(iced::Size::new(w, h), 1.0, col(crate::BG));
+            if let Some(o) = &out {
+                image::RgbaImage::from_raw(w, h, px).unwrap().save(format!("{o}/gfx_{name}.png")).unwrap();
+            }
+        }
     }
 
     #[test]

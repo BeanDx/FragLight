@@ -20,6 +20,8 @@ pub struct Fx {
     pub replay_mark: bool,
     pub replay_voice: bool,
     pub voice_tail: bool,
+    /// plates of whoever is talking, drawn by the game itself (only with the "game" HUD)
+    pub voice_hud: bool,
     pub cam_orbit: bool,
     pub kill_flash: bool,
     pub flash_color: String,
@@ -36,6 +38,9 @@ pub struct Fx {
     pub edit_words: bool,
     pub rtx: bool,
     pub ultra: bool,
+    /// the recording is lit anew (rec/light.rs), and it has rained there
+    pub light: bool,
+    pub rain: bool,
     pub potato: bool,
     /// Pixel world (rec/pixel.rs) and its parts
     pub pixel: bool,
@@ -74,6 +79,7 @@ impl Default for Fx {
             replay_mark: true,
             replay_voice: false,
             voice_tail: true,
+            voice_hud: true,
             cam_orbit: false,
             kill_flash: false,
             flash_color: "pink".into(),
@@ -87,6 +93,8 @@ impl Default for Fx {
             edit_words: true,
             rtx: false,
             ultra: false,
+            light: false,
+            rain: false,
             potato: false,
             pixel: false,
             pixel_weapons: true,
@@ -234,6 +242,10 @@ pub const TAIL_SECS: (u32, u32, u32) = (2, 12, 4);
 impl ClipSettings {
     /// The trail was as long as a frame of the video before its length could be chosen: it stays so for old settings
     fn with_len(mut self) -> Self {
+        // the cinematic look is the new light now
+        if self.fx.rtx && !self.fx.ultra {
+            (self.fx.rtx, self.fx.light) = (false, true);
+        }
         if self.blur_len <= 0.0 {
             self.blur_len = (600.0 / self.fps.max(1) as f32).round() / 10.0;
         }
@@ -334,6 +346,15 @@ pub fn save(c: &ClipSettings) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cinematic_look_becomes_the_new_light() {
+        let read = |fx: &str| serde_json::from_str::<ClipSettings>(&format!("{{\"fx\":{fx}}}")).unwrap().with_len().fx;
+        let f = read(r#"{"rtx":true}"#);
+        assert!(f.light && !f.rtx);
+        let f = read(r#"{"rtx":true,"ultra":true}"#);
+        assert!(f.rtx && f.ultra && !f.light);
+    }
 
     /// Real videos: Mbit/s from their files next to the guess
     #[test]

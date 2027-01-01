@@ -44,7 +44,7 @@ pub(crate) fn explain(out: &str) -> Option<Crash> {
         let (m, code) = r.split_once('|').unwrap_or((r, ""));
         (m.trim().to_string(), code.trim().trim_start_matches("0x").to_lowercase())
     }));
-    let gpu_hint = t!("Most likely the GPU ran out of memory: set the final video to 60 fps or lower the smoothness, turn off Mega quality and Cinematic RTX, update the driver");
+    let gpu_hint = t!("Most likely the GPU ran out of memory: set the final video to 60 fps or lower the smoothness, turn off Max quality, update the driver");
     if let Some((m, code)) = app {
         let l = m.to_lowercase();
         let has = |keys: &[&str]| keys.iter().any(|k| l.starts_with(k));
@@ -57,7 +57,7 @@ pub(crate) fn explain(out: &str) -> Option<Crash> {
         } else if l.starts_with("afxhooksource") {
             crash(t!("Crashed in HLAE ({m})", m), t!("This usually happens after a CS2 update: update HLAE and start the render again"))
         } else if l.starts_with("reshade") {
-            crash(t!("Crashed in ReShade ({m})", m), t!("Turn off Cinematic RTX and Mega quality"))
+            crash(t!("Crashed in ReShade ({m})", m), t!("Turn off Max quality"))
         } else if code == "c0000017" || code == "e0000008" {
             crash(t!("Out of memory ({m})", m), t!("Close other programs, set the final video to 60 fps or lower the smoothness"))
         } else if tdr {

@@ -711,13 +711,13 @@ impl canvas::Program<Msg> for Bars {
 }
 
 /// Note in place of the HUD choice while the pixel one is on
-pub(crate) fn hud_note<'a>() -> Element<'a, Msg> {
+pub(crate) fn hud_note<'a>(glow: f32) -> Element<'a, Msg> {
     container(text(t!("The HUD now comes from the Pixel world. To pick another one, turn off \"Hearts and HUD\" there.")).size(12.5).color(col(TEXT)))
         .padding([10, 14])
         .width(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(ca(ACC, 0.08))),
-            border: Border { color: ca(ACC, 0.35), width: 1.0, radius: 10.0.into() },
+        .style(move |_| container::Style {
+            background: Some(Background::Color(ca(ACC, 0.08 + 0.14 * glow))),
+            border: Border { color: ca(ACC, 0.35 + 0.65 * glow), width: 1.0 + glow, radius: 10.0.into() },
             ..Default::default()
         })
         .into()

@@ -12,7 +12,7 @@ use std::process::Command;
 use crate::s2v::{BUSY, S2V_VERSION, csgo_dir, ensure_cli};
 
 /// map compression version (scripts/slim-map.cjs): when it changes, exported maps get rebuilt
-const SLIM_VERSION: u32 = 4;
+const SLIM_VERSION: u32 = 5;
 
 fn base() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("clipforge")
@@ -83,6 +83,34 @@ pub fn map_file(cs2: &str, map: &str, stage: &dyn Fn(&str)) -> Result<PathBuf, S
     slim.map_err(|e| t!("could not prepare map {map}: {e}", map, e))?;
     let _ = fs::write(&stamp_file, &stamp);
     Ok(bin)
+}
+
+/// The sun of the map, from its entities
+pub fn sun(cs2: &str, map: &str) -> Result<clipforge_light::Sun, String> {
+    let _busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+    let map = safe_map(map)?;
+    let csgo = csgo_dir(cs2).ok_or(t!("CS2 folder not found - set cs2.exe in settings"))?;
+    let mut cmd = Command::new(ensure_cli()?);
+    cmd.arg("-i").arg(csgo.join("maps").join(format!("{map}.vpk"))).arg("-f").arg(format!("maps/{map}/entities/default_ents.vents_c")).args(["-b", "DATA"]);
+    crate::util::no_window(&mut cmd);
+    let out = cmd.output().map_err(|e| t!("could not start Source 2 Viewer: {e}", e))?;
+    find_sun(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| "no light_environment".into())
+}
+
+/// Entities come as text, one value a line; the one of the sun is light_environment
+fn find_sun(text: &str) -> Option<clipforge_light::Sun> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let at = lines.iter().position(|l| *l == "classname = \"light_environment\"")?;
+    // values of one entity are together between two brackets
+    let from = lines[..at].iter().rposition(|l| *l == "{")?;
+    let till = at + lines[at..].iter().position(|l| l.starts_with('}'))?;
+    let nums = |key: &str| -> Option<Vec<f32>> {
+        let v = lines[from..till].iter().find_map(|l| l.strip_prefix(key)?.trim_start().strip_prefix('='))?;
+        Some(v.split(|c: char| !(c.is_ascii_digit() || ".-eE".contains(c))).filter_map(|x| x.parse().ok()).collect())
+    };
+    let (angles, color) = (nums("angles")?, nums("color")?);
+    let off = lines[from..till].contains(&"enabled = false") || nums("brightness").and_then(|b| b.first().copied()).is_some_and(|b| b < 0.2);
+    Some(clipforge_light::Sun { pitch: *angles.first()?, yaw: *angles.get(1)?, color: color.first_chunk().copied()?, shines: !off })
 }
 
 /// Map geometry in Source coordinates (inches, z up), all meshes merged into one
@@ -553,4 +581,32 @@ pub fn sounds(cs2: &str) -> Result<Vec<(String, PathBuf)>, String> {
     }
     let _ = fs::write(&stamp_file, &stamp);
     Ok(got)
+}
+
+#[cfg(test)]
+mod sun_tests {
+    use super::*;
+
+    #[test]
+    fn the_sun_is_read_from_the_entities() {
+        let text = "[\n{\nvalues = {\nangles = [ 1.0, 2.0, 0.0 ]\nclassname = \"prop\"\n}\n},\n{\nvalues = \n{\nenabled = true\ncolor = [ 255, 222, 189 ]\nbrightness = 2.5\nclassname = \"light_environment\"\nangles = [ 50.0, 43.0, 0.0 ]\n}\n}\n]";
+        let s = find_sun(text).unwrap();
+        assert_eq!((s.pitch, s.yaw, s.color, s.shines), (50.0, 43.0, [255.0, 222.0, 189.0], true));
+        assert!(!find_sun(&text.replace("brightness = 2.5", "brightness = 0.0")).unwrap().shines);
+        assert!(find_sun("nothing").is_none());
+    }
+
+    /// LIGHT_DEMO=<demo> LIGHT_CS2=<cs2.exe> LIGHT_MAPS="de_x de_y": what the light needs from the game, for real
+    #[test]
+    #[ignore]
+    fn the_scene_of_a_demo() {
+        let (demo, cs2) = (std::env::var("LIGHT_DEMO").unwrap(), std::env::var("LIGHT_CS2").unwrap());
+        for map in std::env::var("LIGHT_MAPS").unwrap_or_default().split_whitespace() {
+            println!("{map}: {:?}", sun(&cs2, map));
+        }
+        let t = std::time::Instant::now();
+        let s = crate::rec::light::scene(&cs2, &demo, &|s| println!("{s}")).unwrap();
+        println!("{} {:?} {:?}, {} events, {:.1} s", s.name, s.map, s.sun, s.events.len(), t.elapsed().as_secs_f64());
+        clipforge_light::Map::open(&s.map).unwrap();
+    }
 }

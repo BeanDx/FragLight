@@ -4,7 +4,7 @@
 // Цвет — из настоящей текстуры материала: она уменьшается до 16×16 и берётся в точке UV вершины.
 // Так карта выглядит как макет в своих цветах (песок Dust2, синие двери), а самих текстур в файле нет.
 // argv: <in.glb> <out.bin>
-// Формат: "S3D2", uint32 вершин, uint32 индексов, uint32 0; float32[3V] позиции; int8[4V] нормали;
+// Формат: "S3D2", uint32 вершин, uint32 индексов, uint32 из них сплошных (они первые); float32[3V] позиции; int8[4V] нормали;
 // uint8[4V] цвет (линейный RGB, 4-й байт 0); uint32[I] индексы.
 // Без текстур (glb без материалов) — цвет серый.
 const fs = require("fs");
@@ -159,7 +159,8 @@ try {
   };
   for (const r of j.scenes[j.scene || 0].nodes) walk(r, null);
 
-  const P = [], N = [], C = [], I = [];
+  // I — то, сквозь что свет не проходит, T — стекло, листва, сетки: новый свет (light/) берёт только первое
+  const P = [], N = [], C = [], I = [], T = [];
   let base = 0;
   for (let ni = 0; ni < j.nodes.length; ni++) {
     const node = j.nodes[ni];
@@ -174,6 +175,7 @@ try {
       // наклейки поверх стен (overlay) и эффекты (лучи, дымка) без текстур мерцают и лежат плитами
       const shader = j.materials?.[prim.material]?.extras?.vmat?.ShaderName || "";
       if (/overlay|effects/i.test(shader)) continue;
+      const see = ["MASK", "BLEND"].includes(j.materials?.[prim.material]?.alphaMode) ? T : I;
       const mc = colorOf(prim.material);
       const ua = prim.attributes.TEXCOORD_0 != null ? j.accessors[prim.attributes.TEXCOORD_0] : null;
       const uv = ua && ua.componentType === 5126 ? view(ua) : null;
@@ -225,7 +227,7 @@ try {
           }
           C.push(Math.round(Math.min(1, cr) * 255), Math.round(Math.min(1, cg) * 255), Math.round(Math.min(1, cb) * 255), 0);
         }
-        I.push(r);
+        see.push(r);
       }
       base += remap.size;
     }
@@ -235,16 +237,18 @@ try {
   const head = Buffer.alloc(16);
   head.write("S3D2", 0, "ascii");
   head.writeUInt32LE(V, 4);
-  head.writeUInt32LE(I.length, 8);
+  head.writeUInt32LE(I.length + T.length, 8);
+  head.writeUInt32LE(I.length, 12);
   const fd = fs.openSync(out + ".tmp", "w");
   fs.writeSync(fd, head);
   fs.writeSync(fd, Buffer.from(Float32Array.from(P).buffer));
   fs.writeSync(fd, Buffer.from(Int8Array.from(N).buffer));
   fs.writeSync(fd, Buffer.from(Uint8Array.from(C).buffer));
   fs.writeSync(fd, Buffer.from(Uint32Array.from(I).buffer));
+  fs.writeSync(fd, Buffer.from(Uint32Array.from(T).buffer));
   fs.closeSync(fd);
   fs.renameSync(out + ".tmp", out);
-  process.stdout.write(JSON.stringify({ vertices: V, triangles: I.length / 3 }));
+  process.stdout.write(JSON.stringify({ vertices: V, triangles: (I.length + T.length) / 3 }));
 } catch (e) {
   process.stderr.write(String(e && e.message ? e.message : e));
   process.exit(1);

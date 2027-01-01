@@ -225,9 +225,9 @@ fn run(p: &Plan) -> Vec<Issue> {
         check_gpus(&mut v);
         if let Some((name, mem)) = low_vram(gpus(), p.rec_fps, p.ultra) {
             let text = if p.ultra {
-                "{0} has only {1} GB of video memory, and recording will run at {2} fps at double resolution. CS2 may silently crash when a clip starts. Turn off Mega quality and Cinematic RTX, set the final video to 60 fps or lower the smoothness"
+                "{0} has only {1} GB of video memory, and recording will run at {2} fps at double resolution. CS2 may silently crash when a clip starts. Turn off Max quality, set the final video to 60 fps or lower the smoothness"
             } else {
-                "{0} has only {1} GB of video memory, and recording will run at {2} fps. CS2 may silently crash when a clip starts. Set the final video to 60 fps or lower the smoothness, turn off Cinematic RTX"
+                "{0} has only {1} GB of video memory, and recording will run at {2} fps. CS2 may silently crash when a clip starts. Set the final video to 60 fps or lower the smoothness"
             };
             v.push(issue("warn", text, vec![name, format!("{mem:.0}"), p.rec_fps.to_string()]));
         }

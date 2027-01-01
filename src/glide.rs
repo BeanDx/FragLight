@@ -19,16 +19,22 @@ pub struct Glide<'a, M, T, R> {
     content: Element<'a, M, T, R>,
     id: Id,
     on_move: Option<M>,
+    on_wheel: Option<M>,
 }
 
 pub fn glide<'a, M, T, R>(content: impl Into<Element<'a, M, T, R>>, id: impl Into<Id>) -> Glide<'a, M, T, R> {
-    Glide { content: content.into(), id: id.into(), on_move: None }
+    Glide { content: content.into(), id: id.into(), on_move: None, on_wheel: None }
 }
 
 impl<'a, M, T, R> Glide<'a, M, T, R> {
     /// Message published on every glide step (the scrollable's own on_scroll doesn't see them)
     pub fn on_move(mut self, m: Option<M>) -> Self {
         self.on_move = m;
+        self
+    }
+    /// Message published when the user turns the wheel or scrolls on a touchpad over the page
+    pub fn on_wheel(mut self, m: Option<M>) -> Self {
+        self.on_wheel = m;
         self
     }
 }
@@ -100,6 +106,11 @@ impl<'a, M: Clone, T, R: renderer::Renderer> Widget<M, T, R> for Glide<'a, M, T,
         self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
     }
     fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &R, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, M>, viewport: &Rectangle) {
+        if let (Some(m), Event::Mouse(mouse::Event::WheelScrolled { .. })) = (&self.on_wheel, event)
+            && cursor.is_over(layout.bounds())
+        {
+            shell.publish(m.clone());
+        }
         let wheel = matches!(event, Event::Mouse(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { .. } })) && cursor.is_over(layout.bounds());
         if wheel {
             let Some((before, _)) = self.probe(tree, layout, renderer, None) else {

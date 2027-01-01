@@ -1,12 +1,14 @@
 // Tiles that change places by dragging. They go one after another and wrap to the next line. The one under
 // the cursor is lifted and follows it, the rest slide apart and show where it lands. Every tile is known by
 // its key, so it also slides to its place when tiles are added, removed or put in order from outside.
-use crate::{ACC, DIM, LINE_HI, ca, col, mix};
+// A cross on the right of a tile takes it out.
+use crate::{ACC, DIM, LINE_HI, RED, ca, col, mix};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
+use iced::advanced::text::{self, Text};
 use iced::advanced::widget::{Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget, mouse};
-use iced::{Background, Border, Color, Element, Event, Length, Point, Rectangle, Shadow, Size, Vector, window};
+use iced::{Background, Border, Color, Element, Event, Font, Length, Point, Rectangle, Shadow, Size, Vector, window};
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -14,6 +16,8 @@ const GAP: f32 = 6.0;
 const RADIUS: f32 = 9.0;
 /// room on the left of a tile for the dots it is taken by
 const GRIP: f32 = 21.0;
+/// room on the right of a tile for its cross
+const CROSS: f32 = 24.0;
 /// catch-up speed of the sliding tiles, 1/s
 const RATE: f32 = 18.0;
 /// a press becomes a drag after this many pixels
@@ -22,11 +26,13 @@ const START: f32 = 4.0;
 pub struct Reorder<'a, M, T, R> {
     tiles: Vec<(String, Element<'a, M, T, R>)>,
     on_move: Box<dyn Fn(usize, usize) -> M + 'a>,
+    on_remove: Box<dyn Fn(usize) -> M + 'a>,
 }
 
-/// Tiles with their keys; the message gets the old and the new place of the dragged one
-pub fn reorder<'a, M, T, R>(tiles: Vec<(String, Element<'a, M, T, R>)>, on_move: impl Fn(usize, usize) -> M + 'a) -> Reorder<'a, M, T, R> {
-    Reorder { tiles, on_move: Box::new(on_move) }
+/// Tiles with their keys; the messages get the old and the new place of the dragged one, and the place of the one
+/// taken out
+pub fn reorder<'a, M, T, R>(tiles: Vec<(String, Element<'a, M, T, R>)>, on_move: impl Fn(usize, usize) -> M + 'a, on_remove: impl Fn(usize) -> M + 'a) -> Reorder<'a, M, T, R> {
+    Reorder { tiles, on_move: Box::new(on_move), on_remove: Box::new(on_remove) }
 }
 
 struct Drag {
@@ -43,6 +49,7 @@ struct Look {
     at: Point,
     hover: f32,
     lift: f32,
+    cross: f32,
 }
 
 #[derive(Default)]
@@ -51,6 +58,8 @@ struct State {
     looks: HashMap<String, Look>,
     sizes: HashMap<String, Size>,
     hover: Option<String>,
+    /// the mouse is on the cross of the tile under it
+    cross: bool,
     last: Option<Instant>,
 }
 
@@ -102,6 +111,14 @@ impl<M, T, R> Reorder<'_, M, T, R> {
         // looks are where the tiles are drawn; their sizes come from the last layout
         self.tiles.iter().position(|(k, _)| st.looks.get(k).is_some_and(|l| st.size(k).is_some_and(|s| Rectangle::new(l.at, s).contains(p))))
     }
+
+    /// The tile whose cross is under the mouse
+    fn crossed(&self, st: &State, p: Point) -> Option<usize> {
+        self.over(st, p).filter(|&i| {
+            let k = &self.tiles[i].0;
+            st.looks.get(k).zip(st.size(k)).is_some_and(|(l, s)| p.x >= l.at.x + s.width - CROSS)
+        })
+    }
 }
 
 impl State {
@@ -110,7 +127,7 @@ impl State {
     }
 }
 
-impl<M, T, R: renderer::Renderer> Widget<M, T, R> for Reorder<'_, M, T, R> {
+impl<M, T, R: text::Renderer<Font = Font>> Widget<M, T, R> for Reorder<'_, M, T, R> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
     }
@@ -130,12 +147,12 @@ impl<M, T, R: renderer::Renderer> Widget<M, T, R> for Reorder<'_, M, T, R> {
     fn layout(&mut self, tree: &mut Tree, renderer: &R, limits: &layout::Limits) -> layout::Node {
         let width = limits.max().width;
         let grip = if self.tiles.len() > 1 { GRIP } else { 0.0 };
-        let inner = layout::Limits::new(Size::ZERO, Size::new((width - grip).max(0.0), f32::INFINITY));
+        let inner = layout::Limits::new(Size::ZERO, Size::new((width - grip - CROSS).max(0.0), f32::INFINITY));
         let nodes: Vec<layout::Node> = self.tiles.iter_mut().zip(&mut tree.children)
             .map(|(t, tr)| {
                 let n = t.1.as_widget_mut().layout(tr, renderer, &inner);
                 let s = n.size();
-                layout::Node::with_children(Size::new(s.width + grip, s.height), vec![n.move_to(Point::new(grip, 0.0))])
+                layout::Node::with_children(Size::new(s.width + grip + CROSS, s.height), vec![n.move_to(Point::new(grip, 0.0))])
             })
             .collect();
         let sizes: Vec<Size> = nodes.iter().map(|n| n.size()).collect();
@@ -152,7 +169,7 @@ impl<M, T, R: renderer::Renderer> Widget<M, T, R> for Reorder<'_, M, T, R> {
         st.sizes = self.tiles.iter().zip(&sizes).map(|(t, s)| (t.0.clone(), *s)).collect();
         // a new tile is at its place at once, there's nowhere for it to slide from
         for (t, p) in self.tiles.iter().zip(&place) {
-            st.looks.entry(t.0.clone()).or_insert(Look { at: *p, hover: 0.0, lift: 0.0 });
+            st.looks.entry(t.0.clone()).or_insert(Look { at: *p, hover: 0.0, lift: 0.0, cross: 0.0 });
         }
         st.looks.retain(|k, _| self.tiles.iter().any(|t| &t.0 == k));
         layout::Node::with_children(Size::new(width, all.height), nodes.into_iter().zip(place).map(|(n, p)| n.move_to(p)).collect())
@@ -184,6 +201,23 @@ impl<M, T, R: renderer::Renderer> Widget<M, T, R> for Reorder<'_, M, T, R> {
                         r.fill_quad(Quad { bounds: Rectangle::new(at, Size::new(2.0, 2.0)), border: Border { radius: 1.0.into(), ..Default::default() }, ..Default::default() }, Background::Color(dot));
                     }
                 }
+                let (x, at) = (look.cross, Point::new(b.x + b.width - CROSS / 2.0 - 2.0, b.center_y()));
+                if x > 0.0 {
+                    let border = Border { color: ca(RED, 0.5 * x), width: 1.0, radius: 6.0.into() };
+                    r.fill_quad(Quad { bounds: Rectangle::new(Point::new(at.x - 9.0, at.y - 9.0), Size::new(18.0, 18.0)), border, ..Default::default() }, Background::Color(ca(RED, 0.1 * x)));
+                }
+                let sign = Text {
+                    content: "✕".to_string(),
+                    bounds: Size::new(18.0, 18.0),
+                    size: 10.5.into(),
+                    line_height: Default::default(),
+                    font: r.default_font(),
+                    align_x: text::Alignment::Center,
+                    align_y: iced::alignment::Vertical::Center,
+                    shaping: text::Shaping::Advanced,
+                    wrapping: text::Wrapping::None,
+                };
+                r.fill_text(sign, at, mix(mix(col(0x5c5c6b), col(DIM), h), col(RED), x), *viewport - off);
                 if let Some(c) = l.children().next() {
                     self.tiles[i].1.as_widget().draw(&tree.children[i], r, theme, style, c, mouse::Cursor::Unavailable, &(*viewport - off));
                 }
@@ -205,17 +239,25 @@ impl<M, T, R: renderer::Renderer> Widget<M, T, R> for Reorder<'_, M, T, R> {
     }
 
     fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, _: &R, _: &mut dyn Clipboard, shell: &mut Shell<'_, M>, _: &Rectangle) {
-        if self.tiles.len() < 2 {
-            tree.state.downcast_mut::<State>().drag = None;
-            return;
-        }
         let st = tree.state.downcast_mut::<State>();
+        // a lone tile has nowhere to go
+        if self.tiles.len() < 2 {
+            st.drag = None;
+        }
         let origin = layout.position();
         let local = |p: Point| Point::new(p.x - origin.x, p.y - origin.y);
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let Some(p) = cursor.position().map(local) else { return };
                 let Some(i) = self.over(st, p) else { return };
+                if self.crossed(st, p).is_some() {
+                    shell.publish((self.on_remove)(i));
+                    shell.capture_event();
+                    return;
+                }
+                if self.tiles.len() < 2 {
+                    return;
+                }
                 let key = self.tiles[i].0.clone();
                 let at = st.looks[&key].at;
                 st.drag = Some(Drag { key, hold: p - at, press: p, to: None });
@@ -244,9 +286,11 @@ impl<M, T, R: renderer::Renderer> Widget<M, T, R> for Reorder<'_, M, T, R> {
                     shell.request_redraw();
                     return;
                 }
-                let hover = cursor.position().map(local).and_then(|p| self.over(st, p)).map(|i| self.tiles[i].0.clone());
-                if hover != st.hover {
-                    st.hover = hover;
+                let p = cursor.position().map(local);
+                let hover = p.and_then(|p| self.over(st, p)).map(|i| self.tiles[i].0.clone());
+                let cross = p.is_some_and(|p| self.crossed(st, p).is_some());
+                if (&hover, cross) != (&st.hover, st.cross) {
+                    (st.hover, st.cross) = (hover, cross);
                     shell.request_redraw();
                 }
             }
@@ -277,6 +321,7 @@ impl<M, T, R: renderer::Renderer> Widget<M, T, R> for Reorder<'_, M, T, R> {
                         step(&mut look.at.y, to.y, 0.3);
                     }
                     step(&mut look.hover, hover as u8 as f32, 0.02);
+                    step(&mut look.cross, (hover && st.cross && held.is_none()) as u8 as f32, 0.02);
                     step(&mut look.lift, (held == Some(i)) as u8 as f32, 0.02);
                 }
                 st.last = going.then_some(*now);
@@ -291,10 +336,12 @@ impl<M, T, R: renderer::Renderer> Widget<M, T, R> for Reorder<'_, M, T, R> {
     fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, _: &Rectangle, _: &R) -> mouse::Interaction {
         let st = tree.state.downcast_ref::<State>();
         let o = layout.position();
-        if self.tiles.len() < 2 {
-            mouse::Interaction::None
-        } else if st.drag.is_some() {
+        if st.drag.is_some() {
             mouse::Interaction::Grabbing
+        } else if cursor.position().is_some_and(|p| self.crossed(st, Point::new(p.x - o.x, p.y - o.y)).is_some()) {
+            mouse::Interaction::Pointer
+        } else if self.tiles.len() < 2 {
+            mouse::Interaction::None
         } else if cursor.position().is_some_and(|p| self.over(st, Point::new(p.x - o.x, p.y - o.y)).is_some()) {
             mouse::Interaction::Grab
         } else {
@@ -303,7 +350,7 @@ impl<M, T, R: renderer::Renderer> Widget<M, T, R> for Reorder<'_, M, T, R> {
     }
 }
 
-impl<'a, M: 'a, T: 'a, R: renderer::Renderer + 'a> From<Reorder<'a, M, T, R>> for Element<'a, M, T, R> {
+impl<'a, M: 'a, T: 'a, R: text::Renderer<Font = Font> + 'a> From<Reorder<'a, M, T, R>> for Element<'a, M, T, R> {
     fn from(r: Reorder<'a, M, T, R>) -> Self {
         Element::new(r)
     }

@@ -31,10 +31,24 @@ index 72597ba..80cf385 100644
  			advancedfx::Message("mirv_pov enabled. Use mp_forcecamera 0 for cross-team switching.\n");
  			return;
 diff --git a/AfxHookSource2/MirvPovCore.cpp b/AfxHookSource2/MirvPovCore.cpp
-index 27be2ba..fee590e 100644
+index 27be2ba..860b581 100644
 --- a/AfxHookSource2/MirvPovCore.cpp
 +++ b/AfxHookSource2/MirvPovCore.cpp
-@@ -179,23 +179,26 @@ void MirvPov_OnPanoramaLayoutFileLoaded(const char * filePath)
+@@ -157,13 +157,6 @@ void MirvPov_OnFrameStageBefore(int frameStage)
+     MirvPovScoreboard_Update();
+ }
+ 
+-void MirvPov_OnFrameStageAfter(int frameStage)
+-{
+-    if(SOURCESDK::CS2::FRAME_RENDER_PASS == frameStage) {
+-        MirvPovVoice_AfterRenderPass();
+-    }
+-}
+-
+ void MirvPov_OnGameEvent(SOURCESDK::CS2::IGameEvent * event)
+ {
+     MirvPovFeedback_HandleGameEvent(event);
+@@ -179,23 +172,26 @@ void MirvPov_OnPanoramaLayoutFileLoaded(const char * filePath)
      MirvPovHud_OnPanoramaLayoutFileLoaded(filePath);
  }
  
@@ -69,6 +83,18 @@ index 27be2ba..fee590e 100644
  }
  
  void MirvPov_Disable()
+diff --git a/AfxHookSource2/MirvPovCore.h b/AfxHookSource2/MirvPovCore.h
+index 3b259c8..39a496b 100644
+--- a/AfxHookSource2/MirvPovCore.h
++++ b/AfxHookSource2/MirvPovCore.h
+@@ -30,7 +30,6 @@ void MirvPov_PopHookReturnAddress(void * previous);
+ 
+ void MirvPov_UpdateSeekDetection();
+ void MirvPov_OnFrameStageBefore(int frameStage);
+-void MirvPov_OnFrameStageAfter(int frameStage);
+ void MirvPov_OnGameEvent(SOURCESDK::CS2::IGameEvent * event);
+ void MirvPov_OnPanoramaDllLoaded(HMODULE panoramaDll);
+ void MirvPov_OnPanoramaLayoutFileLoaded(const char * filePath);
 diff --git a/AfxHookSource2/MirvPovTeamHealth.cpp b/AfxHookSource2/MirvPovTeamHealth.cpp
 index 9ef6c82..074e6c2 100644
 --- a/AfxHookSource2/MirvPovTeamHealth.cpp
@@ -106,18 +132,328 @@ index 9ef6c82..074e6c2 100644
          g_OrgGetLocalPlayerController = nullptr;
          g_GetPlayerControllerFromSlot = nullptr;
 diff --git a/AfxHookSource2/MirvPovVoice.cpp b/AfxHookSource2/MirvPovVoice.cpp
-index f79ce99..e612909 100644
+index f79ce99..8434c7c 100644
 --- a/AfxHookSource2/MirvPovVoice.cpp
 +++ b/AfxHookSource2/MirvPovVoice.cpp
-@@ -159,7 +159,11 @@ static bool MirvPov_IsVoicePlayerSlotOnWatchedTeam(unsigned int playerSlot) {
-         && voiceController->GetTeam() == watchedTeam;
+@@ -26,30 +26,27 @@ extern SOURCESDK::CS2::ISource2EngineToClient * g_pEngineToClient;
+ 
+ #pragma intrinsic(_ReturnAddress)
+ 
+-static constexpr int kMirvPovIsPlayingDemoVtableIndex = 42;
+ static constexpr int kMirvPovVoiceSeekThresholdTicks = 16;
+-static constexpr int kMirvPovVoiceSeekClearRenderPasses = 3;
+-static constexpr float kMirvPovSyntheticSpeakingSeconds = 0.65f;
++static constexpr float kMirvPovVoiceLevelSeconds = 0.2f; // the game itself drops a voice level after this time
+ 
+ static int g_MirvPovVoiceLastDemoTick = INT_MIN;
+-static int g_MirvPovVoiceClearRenderPasses = 0;
+-static bool g_MirvPovVoiceHadDemoFile = false;
+-static float g_MirvPovSyntheticSpeakingUntil[64] = {};
+-static size_t g_MirvPovShowSpeakerRetAddr = 0;
+-static size_t g_MirvPovServerVoiceDataAddr = 0;
+-static size_t g_MirvPovVoiceStatusGetAddr = 0;
+-static size_t g_MirvPovVoiceStatusUpdateSpeakerStatusAddr = 0;
+ 
+-typedef bool (*MirvPov_IsPlayingDemo_t)(void * This);
+-static MirvPov_IsPlayingDemo_t g_Org_MirvPov_IsPlayingDemo = nullptr;
+-static bool g_bMirvPovIsPlayingDemoHooked = false;
++// The game shows the voice plate of a player while CVoiceStatus has the talking bit set and the voice level is above 0.
++// The engine reports both when a voice packet is played, but for a demo client.dll passes no place for the level,
++// so nothing is reported. We pass one and keep the levels. The voice itself is played as before.
++// Packets of players left out by tv_listen_voice_indices never get here: a plate always has an audible voice.
++struct MirvPovVoiceLevel {
++    float level;
++    float time;
++};
++static MirvPovVoiceLevel g_MirvPovVoiceLevels[64] = {};
+ 
+-typedef __int64 (__fastcall * MirvPov_ServerVoiceData_t)(__int64 This, __int64 msg);
+-static MirvPov_ServerVoiceData_t g_Org_MirvPov_ServerVoiceData = nullptr;
+-static bool g_bMirvPovServerVoiceDataHooked = false;
++typedef __int64 (__fastcall * MirvPov_PlayVoice_t)(void * This, unsigned __int64 xuid, int entityIndex, const void * audio, const unsigned char * data, unsigned int size, bool isDemo, void * outLevel);
++static MirvPov_PlayVoice_t g_Org_MirvPov_PlayVoice = nullptr;
++static size_t g_MirvPovPlayDemoVoiceRetAddr = 0;
+ 
+-typedef __int64 (__fastcall * MirvPov_VoiceStatus_Get_t)();
+-typedef __int64 (__fastcall * MirvPov_VoiceStatus_UpdateSpeakerStatus_t)(__int64 voiceStatus, unsigned int playerSlot, int localSlot, unsigned __int8 talking);
++typedef float (__fastcall * MirvPov_GetVoiceLevel_t)(int playerSlot);
++static MirvPov_GetVoiceLevel_t g_Org_MirvPov_GetVoiceLevel = nullptr;
+ 
+ struct MirvPovVoiceMaskCvar {
+     const char * name;
+@@ -102,64 +99,15 @@ static void MirvPov_RestoreVoiceMaskCvar(MirvPovVoiceMaskCvar & state) {
+     state.previousValueSaved = false;
  }
  
+-static bool MirvPov_IsVoiceHudReady() {
+-    return g_MirvPovVoiceStatusGetAddr && g_MirvPovVoiceStatusUpdateSpeakerStatusAddr;
+-}
+-
+-static void MirvPov_SetSyntheticSpeaking(unsigned int playerSlot, bool speaking) {
+-    if(64 <= playerSlot || !MirvPov_IsVoiceHudReady()) return;
+-    __int64 voiceStatus = ((MirvPov_VoiceStatus_Get_t)g_MirvPovVoiceStatusGetAddr)();
+-    if(!voiceStatus) return;
+-
+-    ((MirvPov_VoiceStatus_UpdateSpeakerStatus_t)g_MirvPovVoiceStatusUpdateSpeakerStatusAddr)(voiceStatus, playerSlot, -1, speaking ? 1 : 0);
+-    g_MirvPovSyntheticSpeakingUntil[playerSlot] = speaking ? g_MirvTime.curtime_get() + kMirvPovSyntheticSpeakingSeconds : 0.0f;
+-}
+-
+-static void MirvPov_ForceClearSyntheticSpeaking() {
+-    for(int i = 0; i < 64; ++i) {
+-        if(0.0f < g_MirvPovSyntheticSpeakingUntil[i]) MirvPov_SetSyntheticSpeaking(i, false);
+-        g_MirvPovSyntheticSpeakingUntil[i] = 0.0f;
+-    }
+-}
+-
+-static void MirvPov_RequestFullVoiceClear() {
+-    if(g_MirvPovVoiceClearRenderPasses < kMirvPovVoiceSeekClearRenderPasses) {
+-        g_MirvPovVoiceClearRenderPasses = kMirvPovVoiceSeekClearRenderPasses;
+-    }
+-}
+-
+-static bool MirvPov_TryClearAllSpeakingSlots() {
+-    if(!MirvPov_IsVoiceHudReady()) return false;
+-    __int64 voiceStatus = ((MirvPov_VoiceStatus_Get_t)g_MirvPovVoiceStatusGetAddr)();
+-    if(!voiceStatus) return false;
+-
+-    auto updateSpeakerStatus = (MirvPov_VoiceStatus_UpdateSpeakerStatus_t)g_MirvPovVoiceStatusUpdateSpeakerStatusAddr;
+-    for(unsigned int playerSlot = 0; playerSlot < 64; ++playerSlot) {
+-        updateSpeakerStatus(voiceStatus, playerSlot, -1, 0);
+-        g_MirvPovSyntheticSpeakingUntil[playerSlot] = 0.0f;
+-    }
+-    return true;
++static void MirvPov_ClearVoiceLevels() {
++    memset(g_MirvPovVoiceLevels, 0, sizeof(g_MirvPovVoiceLevels));
+ }
+ 
+-void MirvPov_ClearSyntheticSpeaking() {
+-    MirvPov_ForceClearSyntheticSpeaking();
+-}
+-
+-static bool MirvPov_IsVoicePlayerSlotOnWatchedTeam(unsigned int playerSlot) {
+-    if(64 <= playerSlot) return false;
+-
+-    CEntityInstance * watchedController = GetCurrentPovPlayerController();
+-    if(nullptr == watchedController || !watchedController->IsPlayerController()) return false;
+-    int watchedTeam = watchedController->GetTeam();
+-    if(watchedTeam != 2 && watchedTeam != 3) return false;
+-
+-    CEntityInstance * voiceController = GetEntityFromIndex((int)playerSlot + 1);
+-    return nullptr != voiceController
+-        && voiceController->IsPlayerController()
+-        && voiceController->GetTeam() == watchedTeam;
+-}
 +extern int g_MirvPovParts;
-+
+ 
 +// 16384 in mirv_pov_parts: hear only the watched player's team (as in game); off = tv_listen_voice_indices stays as set
  void MirvPov_UpdateVoiceTeam() {
 +    if(!(g_MirvPovParts & 16384)) return;
      CEntityInstance * watchedController = GetCurrentPovPlayerController();
      if(nullptr == watchedController || !watchedController->IsPlayerController()) return;
+ 
+@@ -179,75 +127,61 @@ void MirvPov_UpdateVoiceTeam() {
+     MirvPov_SetVoiceMaskCvar(g_MirvPovVoiceMaskHigh, (int32_t)highMask);
+ }
+ 
+-static void MirvPov_UpdateSyntheticSpeakingExpiry() {
+-    float curTime = g_MirvTime.curtime_get();
+-    for(int i = 0; i < 64; ++i) {
+-        if(0.0f < g_MirvPovSyntheticSpeakingUntil[i] && g_MirvPovSyntheticSpeakingUntil[i] <= curTime) {
+-            MirvPov_SetSyntheticSpeaking(i, false);
+-        }
+-    }
++// the hooks stay once they are in, so 16 in mirv_pov_parts is asked every time
++static bool MirvPov_ShowsVoicePlates() {
++    return MirvPov_IsEnabled() && (g_MirvPovParts & 16);
+ }
+ 
+-static bool New_MirvPov_IsPlayingDemo(void * This) {
+-    void * ret = _ReturnAddress();
+-    bool result = g_Org_MirvPov_IsPlayingDemo(This);
+-    if(MirvPov_IsEnabled()
+-        && g_MirvPovShowSpeakerRetAddr
+-        && (size_t)ret == g_MirvPovShowSpeakerRetAddr) return false;
+-    return result;
+-}
++static __int64 __fastcall New_MirvPov_PlayVoice(void * This, unsigned __int64 xuid, int entityIndex, const void * audio, const unsigned char * data, unsigned int size, bool isDemo, void * outLevel) {
++    if(!isDemo || outLevel || (size_t)_ReturnAddress() != g_MirvPovPlayDemoVoiceRetAddr || !MirvPov_ShowsVoicePlates())
++        return g_Org_MirvPov_PlayVoice(This, xuid, entityIndex, audio, data, size, isDemo, outLevel);
+ 
+-static __int64 __fastcall New_MirvPov_ServerVoiceData(__int64 This, __int64 msg) {
+-    unsigned int playerSlot = msg ? *(unsigned int *)(msg + 104) : 0xFFFFFFFF;
+-    __int64 result = g_Org_MirvPov_ServerVoiceData(This, msg);
+-    if(0 == g_MirvPovVoiceClearRenderPasses
+-        && playerSlot < 64
+-        && MirvPov_IsEnabled()
+-        && MirvPov_IsVoicePlayerSlotOnWatchedTeam(playerSlot)) {
+-        MirvPov_SetSyntheticSpeaking(playerSlot, true);
++    alignas(16) unsigned char levelInfo[64] = {}; // starts with the level as float (0 to 1), the game's own one has 20 bytes
++    __int64 result = g_Org_MirvPov_PlayVoice(This, xuid, entityIndex, audio, data, size, isDemo, levelInfo);
++    if(1 <= entityIndex && entityIndex <= 64) {
++        g_MirvPovVoiceLevels[entityIndex - 1] = { *(float *)levelInfo, g_MirvTime.curtime_get() };
+     }
+     return result;
+ }
+ 
+-static bool MirvPov_ResolveVoiceHud(HMODULE clientDll) {
+-    if(!clientDll) return false;
+-
+-    if(!g_MirvPovShowSpeakerRetAddr) {
+-        size_t matchAddr = getAddress(clientDll, "48 63 ?? 48 8D 0D ?? ?? ?? ?? C6 84 08 ?? ?? ?? ?? 01 48 8B 0D ?? ?? ?? ?? 48 8B 01 FF 90 ?? ?? ?? ?? 84 C0 0F 85");
+-        if(matchAddr) g_MirvPovShowSpeakerRetAddr = matchAddr + 0x22;
+-    }
+-    if(!g_MirvPovServerVoiceDataAddr) {
+-        g_MirvPovServerVoiceDataAddr = getAddress(clientDll, "48 89 4C 24 ?? 53 55 56 57 41 54 41 55 41 57 48 81 EC");
+-    }
+-    if(!g_MirvPovVoiceStatusGetAddr) {
+-        g_MirvPovVoiceStatusGetAddr = getAddress(clientDll, "48 8B 05 ?? ?? ?? ?? C3 CC CC CC CC CC CC CC CC 48 8D 05");
++static float __fastcall New_MirvPov_GetVoiceLevel(int playerSlot) {
++    if(0 <= playerSlot && playerSlot < 64 && MirvPov_ShowsVoicePlates()) {
++        const MirvPovVoiceLevel & voice = g_MirvPovVoiceLevels[playerSlot];
++        float age = g_MirvTime.curtime_get() - voice.time;
++        if(0.0f < voice.level && 0.0f <= age && age <= kMirvPovVoiceLevelSeconds) return voice.level;
+     }
+-    if(!g_MirvPovVoiceStatusUpdateSpeakerStatusAddr) {
+-        g_MirvPovVoiceStatusUpdateSpeakerStatusAddr = getAddress(clientDll, "44 88 4C 24 ?? 44 89 44 24 ?? 89 54 24");
+-    }
+-    return g_MirvPovShowSpeakerRetAddr && g_MirvPovServerVoiceDataAddr && MirvPov_IsVoiceHudReady();
++    return g_Org_MirvPov_GetVoiceLevel(playerSlot);
+ }
+ 
+ static bool MirvPov_EnsureVoiceHudHook(HMODULE clientDll) {
+-    if(!MirvPov_ResolveVoiceHud(clientDll)) return false;
+-
+-    if(!g_bMirvPovIsPlayingDemoHooked) {
+-        if(!g_pEngineToClient) return false;
+-        void ** vtable = *(void ***)g_pEngineToClient;
+-        if(!vtable) return false;
+-        if(!AfxDetourPtr((PVOID*)&(vtable[kMirvPovIsPlayingDemoVtableIndex]), New_MirvPov_IsPlayingDemo, (PVOID*)&g_Org_MirvPov_IsPlayingDemo)) return false;
+-        g_bMirvPovIsPlayingDemoHooked = true;
+-    }
++    if(g_Org_MirvPov_PlayVoice && g_Org_MirvPov_GetVoiceLevel) return true;
++    if(!clientDll) return false;
+ 
+-    if(!g_bMirvPovServerVoiceDataHooked) {
+-        g_Org_MirvPov_ServerVoiceData = (MirvPov_ServerVoiceData_t)g_MirvPovServerVoiceDataAddr;
++    // end of the voice message handler: g_pSoundService->PlayVoice(xuid, entity, &audio, data, size, true, nullptr)
++    size_t playDemoVoice = getAddress(clientDll, "48 8B 0D ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 48 8B 55 ?? 4C 8D 4D ?? 4C 89 74 24 38 45 8B C5 48 89 45 ?? 48 8B 01 C6 44 24 30 01 44 89 7C 24 28 48 89 74 24 20 FF 90 ?? ?? ?? ??");
++    // GetVoiceLevel(slot), CVoiceStatus asks it whether a player with the talking bit is talking
++    size_t getVoiceLevel = getAddress(clientDll, "48 83 EC 28 89 4C 24 30 48 8D 54 24 30 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 63 D0 83 FA FF 75 08 0F 57 C0");
++    if(!playDemoVoice || !getVoiceLevel) return false;
++
++    void * soundService = *(void **)(playDemoVoice + 7 + *(int32_t *)(playDemoVoice + 3));
++    if(!soundService) return false;
++    void ** vtable = *(void ***)soundService;
++    int vtableOffset = *(int32_t *)(playDemoVoice + 0x36);
++    g_MirvPovPlayDemoVoiceRetAddr = playDemoVoice + 0x3a;
++
++    if(!g_Org_MirvPov_GetVoiceLevel) {
++        g_Org_MirvPov_GetVoiceLevel = (MirvPov_GetVoiceLevel_t)getVoiceLevel;
+         DetourTransactionBegin();
+         DetourUpdateThread(GetCurrentThread());
+-        DetourAttach(&(PVOID&)g_Org_MirvPov_ServerVoiceData, New_MirvPov_ServerVoiceData);
+-        if(NO_ERROR != DetourTransactionCommit()) return false;
+-        g_bMirvPovServerVoiceDataHooked = true;
++        DetourAttach(&(PVOID&)g_Org_MirvPov_GetVoiceLevel, New_MirvPov_GetVoiceLevel);
++        if(NO_ERROR != DetourTransactionCommit()) {
++            g_Org_MirvPov_GetVoiceLevel = nullptr;
++            return false;
++        }
+     }
+-    return true;
++    // its result is useless: it is FALSE even after the pointer was replaced
++    AfxDetourPtr((PVOID*)&(vtable[vtableOffset / sizeof(void *)]), New_MirvPov_PlayVoice, (PVOID*)&g_Org_MirvPov_PlayVoice);
++    return nullptr != g_Org_MirvPov_PlayVoice;
+ }
+ 
+ void MirvPov_HookVoiceHud(HMODULE clientDll) {
+@@ -256,58 +190,26 @@ void MirvPov_HookVoiceHud(HMODULE clientDll) {
+     }
+ }
+ 
+-static void MirvPov_UpdateVoiceRuntime() {
+-    if(!g_pEngineToClient) return;
+-
+-    SOURCESDK::CS2::IDemoFile * pDemoFile = g_pEngineToClient->GetDemoFile();
+-    if(!pDemoFile) {
+-        if(g_MirvPovVoiceHadDemoFile) {
+-            g_pEngineToClient->ExecuteClientCmd(0, "servervoice_clear", true);
+-            MirvPov_RequestFullVoiceClear();
+-        }
+-        g_MirvPovVoiceHadDemoFile = false;
+-        g_MirvPovVoiceLastDemoTick = INT_MIN;
+-        return;
+-    }
+-
+-    g_MirvPovVoiceHadDemoFile = true;
+-    int curTick = pDemoFile->GetDemoTick();
+-    if(g_MirvPovVoiceLastDemoTick != INT_MIN) {
+-        int delta = curTick - g_MirvPovVoiceLastDemoTick;
+-        if(delta < 0 || delta > kMirvPovVoiceSeekThresholdTicks) {
+-            g_pEngineToClient->ExecuteClientCmd(0, "servervoice_clear", true);
+-            MirvPov_RequestFullVoiceClear();
+-        }
++static void MirvPov_ClearVoiceLevelsOnSeek() {
++    SOURCESDK::CS2::IDemoFile * pDemoFile = g_pEngineToClient ? g_pEngineToClient->GetDemoFile() : nullptr;
++    int curTick = pDemoFile ? pDemoFile->GetDemoTick() : INT_MIN;
++    if(curTick < g_MirvPovVoiceLastDemoTick || (INT_MIN != g_MirvPovVoiceLastDemoTick && curTick - g_MirvPovVoiceLastDemoTick > kMirvPovVoiceSeekThresholdTicks)) {
++        MirvPov_ClearVoiceLevels();
+     }
+     g_MirvPovVoiceLastDemoTick = curTick;
+-    MirvPov_UpdateSyntheticSpeakingExpiry();
+-}
+-
+-void MirvPov_UpdateVoiceHud() {
+-    if(!MirvPov_IsEnabled()) return;
+-    MirvPov_UpdateVoiceTeam();
+-    MirvPov_UpdateVoiceRuntime();
+ }
+ 
+ void MirvPovVoice_OnRenderPass()
+ {
+     if(MirvPov_IsEnabled()) {
+         MirvPov_UpdateVoiceTeam();
+-        MirvPov_UpdateVoiceRuntime();
+-    }
+-}
+-
+-void MirvPovVoice_AfterRenderPass()
+-{
+-    if(0 < g_MirvPovVoiceClearRenderPasses && MirvPov_TryClearAllSpeakingSlots()) {
+-        --g_MirvPovVoiceClearRenderPasses;
++        MirvPov_ClearVoiceLevelsOnSeek();
+     }
+ }
+ 
+ void MirvPov_ResetVoiceHud() {
+     g_MirvPovVoiceLastDemoTick = INT_MIN;
+-    g_MirvPovVoiceHadDemoFile = false;
+     MirvPov_RestoreVoiceMaskCvar(g_MirvPovVoiceMaskLow);
+     MirvPov_RestoreVoiceMaskCvar(g_MirvPovVoiceMaskHigh);
+-    MirvPov_RequestFullVoiceClear();
++    MirvPov_ClearVoiceLevels();
+ }
+diff --git a/AfxHookSource2/MirvPovVoice.h b/AfxHookSource2/MirvPovVoice.h
+index 95cb78c..61ceffd 100644
+--- a/AfxHookSource2/MirvPovVoice.h
++++ b/AfxHookSource2/MirvPovVoice.h
+@@ -5,7 +5,4 @@
+ void MirvPov_HookVoiceHud(HMODULE clientDll);
+ void MirvPov_ResetVoiceHud();
+ void MirvPov_UpdateVoiceTeam();
+-void MirvPov_UpdateVoiceHud();
+-void MirvPov_ClearSyntheticSpeaking();
+ void MirvPovVoice_OnRenderPass();
+-void MirvPovVoice_AfterRenderPass();
+diff --git a/AfxHookSource2/main.cpp b/AfxHookSource2/main.cpp
+index e5acc3e..f76450d 100644
+--- a/AfxHookSource2/main.cpp
++++ b/AfxHookSource2/main.cpp
+@@ -1539,7 +1539,6 @@ void  new_CS2_Client_FrameStageNotify(void* This, SOURCESDK::CS2::ClientFrameSta
+ 	AfxHookSource2Rs_Engine_OnClientFrameStageNotify(curStage, true);
+ 
+ 	old_CS2_Client_FrameStageNotify(This, curStage);
+-	MirvPov_OnFrameStageAfter(curStage);
+ 
+ 	AfxHookSource2Rs_Engine_OnClientFrameStageNotify(curStage, false);
  

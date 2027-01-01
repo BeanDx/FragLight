@@ -1,6 +1,6 @@
 [package]
 name = "clipforge-core"
-version = "0.32.0"
+version = "0.33.0"
 edition = "2024"
 
 # FragLight backend without UI: game data, match history, Steam
@@ -27,6 +27,7 @@ source2-demo = { path = "../vendor/source2-demo", default-features = false, feat
 # yt-dlp is checked against the hash of its release
 sha2 = "0.10"
 # CS2 picture into CS:GO picture
+clipforge-light = { path = "../light" }
 clipforge-transition = { path = "../transition" }
 # recorded frames of the CS:GO clips
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

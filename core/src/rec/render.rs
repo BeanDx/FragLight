@@ -1,4 +1,6 @@
 use serde::{Deserialize, Serialize};
+use super::host::Ev;
+use super::steps::StepId;
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -198,6 +200,9 @@ pub struct Job {
     // "game": the real CS2 player HUD (mirv_pov from our HLAE hook, pov.rs)
     #[serde(default)]
     hud: String,
+    // with the "game" HUD: the game shows who is talking
+    #[serde(default)]
+    voice_hud: bool,
     // Pixel world: which parts of it are on (pixel.rs)
     #[serde(default)]
     pixel: crate::rec::pixel::Parts,
@@ -249,7 +254,15 @@ pub struct Job {
     // multi-demo montage: clips go as separate part_NN.mp4 files into this folder, no reel and no notification
     #[serde(default)]
     parts_dir: Option<String>,
-    // Cinematic RTX preset: recording through ReShade with the HLAE addon (reshade.rs)
+    // what the light of every demo needs (light.rs) and which of them a clip is from; empty without "Real light"
+    #[serde(default)]
+    lights: Vec<crate::rec::light::Scene>,
+    #[serde(default)]
+    light_of: Vec<Option<usize>>,
+    // "After rain": puddles and wet floors
+    #[serde(default)]
+    rain: bool,
+    // recording through ReShade with the HLAE addon (reshade.rs)
     #[serde(default)]
     reshade: bool,
     // "Mega quality": our own grain-free ReShade preset (reshade.rs, ULTRA), recording at 2x size
@@ -1502,8 +1515,8 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
         c += &crate::rec::ffmpeg::hlae_setting("cfgray", "-vf format=gray -c:v libx264 -preset veryfast -crf 16 -pix_fmt yuv420p {QUOTE}{AFX_STREAM_PATH}\\video.mp4{QUOTE}", exe.as_deref());
         c += "mirv_streams add viewModelMatte cfvm\nmirv_streams edit cfvm settings cfgray\n";
     }
-    // lyrics in the map need the picture without the interface, the depth and the camera
-    if !j.words.is_empty() {
+    // lyrics in the map and the new light need the picture without the interface, the depth and the camera
+    if !j.words.is_empty() || !j.lights.is_empty() {
         let video = match j.gpu_encoder.as_deref() {
             Some(enc) => codec_args(Some(enc), 18),
             None => ["-c:v", "libx264", "-preset", "superfast", "-crf", "18", "-pix_fmt", "yuv420p"].map(String::from).to_vec(),
@@ -1514,7 +1527,7 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
     // HLAE writes raw take folders (video.mp4 + audio.wav) to a temp folder; only finished clips land in out
     c += &format!("mirv_streams record name \"{}\"\n", work.to_string_lossy().replace('\\', "/"));
     c += &format!("mirv_fov {}\n", j.fov);
-    // Cinematic RTX: ReShade effects (the HLAE addon enables them itself when ReShade is loaded, explicit to be safe)
+    // ReShade effects (the HLAE addon enables them itself when ReShade is loaded, explicit to be safe)
     if j.reshade { c += "mirv_reshade enabled 1\n"; }
     c += &format!(
         "viewmodel_fov {}\nviewmodel_offset_x {}\nviewmodel_offset_y {}\nviewmodel_offset_z {}\n",
@@ -1548,8 +1561,10 @@ fn build_cfg(j: &Job, rec_fps: u32, work: &Path, cfg_dir: &Path) -> (String, Str
         // "As in game": the HUD of whoever we spectate, as they saw it. Off and on again after every
         // playdemo: "true" does nothing while already on, and the new map brings the spectator panel back.
         // Parts without 16384: the hook would force voice chat to the watched player's team every frame,
-        // over the voice chosen in the app (res/pov/README.md)
-    if j.hud == "game" { per_demo += "mirv_pov_parts 16383\nmirv_pov false\nmirv_pov true\n"; }
+        // over the voice chosen in the app (res/pov/README.md). 16: the plates of whoever is talking
+    if j.hud == "game" {
+        per_demo += &format!("mirv_pov_parts {}\nmirv_pov false\nmirv_pov true\n", if j.voice_hud { 16383 } else { 16383 - 16 });
+    }
     // demoui is a toggle: the panel is open when the demo starts, one command closes it.
     if j.hide_demo_ui { per_demo += "demoui\n"; }
     c += &per_demo;
@@ -1845,13 +1860,15 @@ fn recorded_fraction(clips: &[Clip], tick: Option<u32>, takes_done: usize) -> f6
         if i < takes_done.saturating_sub(1) { return len; } // the next recording exists, so this one is complete
         // don't count past the current one: clips of another demo have the same ticks
         if i > takes_done.saturating_sub(1) { return 0; }
-        match tick {
-            Some(t) if t >= c.end => len,
-            Some(t) if t >= c.start => (t - c.start) as u64,
-            _ => 0,
-        }
+        (clip_fraction(c, tick) * len as f64).round() as u64
     }).sum();
     done as f64 / total as f64
+}
+
+// The same for the clip that is being recorded
+fn clip_fraction(c: &Clip, tick: Option<u32>) -> f64 {
+    let len = c.end.saturating_sub(c.start).max(1) as f64;
+    tick.map_or(0.0, |t| (t.saturating_sub(c.start) as f64 / len).min(1.0))
 }
 
 // Closes CS2 and waits until the process is really gone (up to ~15 s)
@@ -1902,7 +1919,7 @@ fn no_video_msg(j: &Job, enc_err: Option<String>) -> String {
     let enc = j.gpu_encoder.as_deref().unwrap_or("libx264");
     let why = enc_err.unwrap_or_else(|| t!("the {enc} encoder didn't start inside the game", enc));
     let fix = if j.gpu_encoder.is_some() {
-        t!("Set the final video to 60 fps or lower the smoothness, turn off Mega quality and Cinematic RTX. If that doesn't help, turn off \"Encode on GPU\": recording goes to the CPU, slower but without using video memory")
+        t!("Set the final video to 60 fps or lower the smoothness, turn off Max quality. If that doesn't help, turn off \"Encode on GPU\": recording goes to the CPU, slower but without using video memory")
     } else {
         t!("Set the final video to 60 fps or lower the smoothness and reinstall HLAE in Settings")
     };
@@ -1994,6 +2011,24 @@ fn night_pre(j: &Job, ff: &Path, d: &Path) -> Option<PathBuf> {
     (cmd.status().map(|s| s.success()).unwrap_or(false) && out.exists()).then_some(out)
 }
 
+// The recording in the new light, before everything else. Its frame rate; None: the clip stays as the game drew it
+fn light_pre(j: &Job, ff: &Path, d: &Path, cl: &Clip, i: usize, studio: &mut crate::rec::light::Studio, on: &dyn Fn(f64)) -> Result<Option<u32>, String> {
+    if cl.night { return Ok(None); }
+    let Some(scene) = j.light_of.get(i).copied().flatten().and_then(|k| j.lights.get(k)) else { return Ok(None) };
+    let (clean, depth) = (stream_file(d, crate::mapwords::CLEAN), stream_file(d, crate::mapwords::DEPTH));
+    let (Some(clean), Some(depth)) = (clean, depth) else { return Err("no depth in the recording".into()) };
+    let least = if j.slowmo || j.edit_fx || !cl.drops.is_empty() || !cl.speed.is_empty() { 3 } else { 1 };
+    let w = crate::rec::light::Want {
+        ff, size: (j.width, j.height), rec_fps: j.src_fps, fps: j.fps, least, rain: j.rain, bare: !j.words.is_empty(), gpu: j.gpu_encoder.as_deref(),
+    };
+    studio.take(d, (&clean, &depth), scene, cl.start, &w, on, &|| CANCEL.load(Ordering::SeqCst)).map(Some)
+}
+
+// A file of the take in the new light, or as it was recorded
+fn lit(d: &Path, name: &str, raw: PathBuf) -> PathBuf {
+    Some(d.join(name)).filter(|p| p.exists()).unwrap_or(raw)
+}
+
 // Lyrics of the track painted in the map, before all effects. None when there's nothing to paint.
 fn words_pre(j: &Job, ff: &Path, d: &Path, cl: &Clip, on: &dyn Fn(f64)) -> Option<PathBuf> {
     if j.words.is_empty() { return None; }
@@ -2004,7 +2039,7 @@ fn words_pre(j: &Job, ff: &Path, d: &Path, cl: &Clip, on: &dyn Fn(f64)) -> Optio
     let main_to = edges[0];
     let kills: Vec<f64> = cl.kill_ticks.iter().map(|&k| at(k)).filter(|&k| k >= 0.0).collect();
     let out = d.join("video_words.mp4");
-    let video = d.join("video.mp4");
+    let (video, clean) = (lit(d, crate::rec::light::LIT, d.join("video.mp4")), lit(d, crate::rec::light::BARE, clean));
     let fps = if j.src_fps > 0 { j.src_fps } else { j.fps * rec_mult(j) } as f64;
     crate::mapwords::compose(&crate::mapwords::Input {
         ff, video: &video, clean: &clean, depth: &depth, cam: &cam, fps, w: j.width as usize, h: j.height as usize,
@@ -2020,7 +2055,7 @@ fn finish_take(j: &Job, ff: &Path, d: &Path, clip: &Clip, dst: &Path, hud_dir: O
     // the words are half of the work
     let share = if words.is_some() { 0.5 } else { 1.0 };
     let made = words.clone();
-    let (v, a) = (night.or(words).unwrap_or_else(|| d.join("video.mp4")), d.join("audio.wav"));
+    let (v, a) = (night.or(words).unwrap_or_else(|| lit(d, crate::rec::light::LIT, d.join("video.mp4"))), d.join("audio.wav"));
     let has_audio = a.exists();
     let hud = hud_dir.map(|h| h.join("hud.ffconcat")).filter(|p| p.exists());
     let lyr = lyr_dir.map(|h| h.join("lyrics.ffconcat")).filter(|p| p.exists());
@@ -2231,6 +2266,13 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
         let _ = super::host::emit(&app, "render-warning", t!("Nobody sings in this part of the track, so the video comes without lyrics").to_string());
     }
     let reuse = job.reuse_last;
+    {
+        use super::steps::{Parts, Plan, joins};
+        let whole = job.parts_dir.is_none();
+        let groups: Vec<Option<u32>> = job.clips.iter().map(|c| c.group).collect();
+        let secs = job.clips.iter().map(|c| c.end.saturating_sub(c.start) as f64 / TICKRATE).collect();
+        app(Ev::Plan(Plan::new(secs, Parts { reuse, light: !job.lights.is_empty(), join: whole && joins(&groups, job.merge), music: !placed.videos.is_empty(), phone: whole && job.phone })));
+    }
     let out_dir = PathBuf::from(&job.out);
     let cache = out_dir.join(LAST_DIR);
     let meta = LastRender {
@@ -2309,8 +2351,8 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
     if job.hud == "game" && !reuse { dll = crate::rec::pov::prepare(&hlae_dir)?; }
     // Pixel world goes in before the HLAE hook: it has to be there when the game opens its files
     let pixel_dll = if job.pixel.any() && !reuse { Some(crate::rec::pixel::prepare(&job.cs2, job.pixel)?) } else { None };
-    // Cinematic RTX: ReShade loads as a second DLL after the HLAE hook, only for this game launch
-    let reshade_dll = if job.reshade && !reuse { Some(crate::rec::reshade::prepare(job.ultra)?) } else { None };
+    // Max quality: ReShade loads as a second DLL after the HLAE hook, only for this game launch
+    let reshade_dll = if job.reshade && !reuse { Some(crate::rec::reshade::prepare()?) } else { None };
     if job.ultra && !reuse {
         if let Err(e) = crate::rec::display::raise_for(job.width * ss, job.height * ss) {
                 let _ = super::host::emit(&app, "render-warning", t!("Mega quality without double resolution: {e}. Enable AMD VSR (Adrenalin → gear → Display → Virtual Super Resolution) or NVIDIA DSR", e));
@@ -2319,7 +2361,12 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
 
     // from here on we look for a CS2 crash in the Windows event log (crash.rs)
     let render_started = std::time::SystemTime::now();
+    app(Ev::Step(StepId::Prep, 0, 1.0));
+    app(Ev::Step(StepId::Game, 0, 0.0));
     thread::spawn(move || {
+        // not 1 before the step is really over: ffmpeg says so a little too early
+        let step = { let app = app.clone(); move |id: StepId, clip: usize, part: f64| app(Ev::Step(id, clip, part.clamp(0.0, 0.999) as f32)) };
+        let step_done = { let app = app.clone(); move |id: StepId, clip: usize| app(Ev::Step(id, clip, 1.0)) };
         // a rebuild doesn't need the game: the take folders are already in the temp folder
         let mut child = if reuse { None } else {
             let mut cmd = Command::new(&job.hlae);
@@ -2354,6 +2401,9 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
         let mut made = 0;
         // "Mega quality": what frame width the game actually recorded (the window may not have outgrown the screen)
         let mut ultra_got: Option<u32> = None;
+        // the new light: what stays on the graphics card between clips, and why it couldn't be put
+        let mut studio = crate::rec::light::Studio::default();
+        let mut no_light: Option<String> = None;
         let mut done_clips: Vec<crate::rec::toast::ToastClip> = Vec::new();
         // for each finished clip: (piece group, round, kills), to merge the pieces of one moment
         let mut done_info: Vec<(Option<u32>, u32, usize)> = Vec::new();
@@ -2392,6 +2442,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                 let mut seen: HashSet<PathBuf> = HashSet::new();
                 // sticky: the arm line can scroll out of the log tail while the game sits waiting for the key
                 let mut armed = false;
+                let mut rec_done = false;
                 while !stop.load(Ordering::SeqCst) {
                     let tail = log_tail(&log).unwrap_or_default();
                     let tick = last_progress_tick(&tail);
@@ -2400,6 +2451,12 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                     let n = seen.len();
                     let finished = recording_finished(&tail, total);
                     if finished { done_at.get_or_insert_with(Instant::now); }
+                    if (finished || n > 0 || tick.is_some()) && !rec_done {
+                        let at = n.clamp(1, total.max(1)) - 1;
+                        app(Ev::Step(StepId::Game, 0, 1.0));
+                        app(if finished { Ev::Step(StepId::Rec, total - 1, 1.0) } else { Ev::Step(StepId::Rec, at, clip_fraction(&clips[at], tick).min(0.999) as f32) });
+                        rec_done = finished;
+                    }
                         // "recording done" stays up five seconds, after that the game can be minimized and the hint isn't needed
                     if done_at.is_some_and(|t| t.elapsed() > Duration::from_secs(5)) {
                         crate::rec::overlay::hide(&app);
@@ -2419,12 +2476,39 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                 crate::rec::overlay::close(&app);
             });
         }
+        // The game is closed as soon as the last clip is on the disk: joining takes minutes, and the demo that plays on
+        // meanwhile takes the processor and the graphics card away from it. `closed` also keeps the end of the render
+        // from closing a game the user has started since.
+        let (recorded, closed) = (std::sync::Arc::new(AtomicBool::new(false)), std::sync::Arc::new(AtomicBool::new(false)));
+        let closer = (!reuse).then(|| {
+            let (stop, log, work, total) = (ov_stop.clone(), console_log.clone(), work.clone(), job.clips.len());
+            let (recorded, closed) = (recorded.clone(), closed.clone());
+            thread::spawn(move || {
+                let mut sizes = HashMap::new();
+                while !stop.load(Ordering::SeqCst) {
+                    if !recorded.load(Ordering::SeqCst) && recording_finished(&log_tail(&log).unwrap_or_default(), total) {
+                        recorded.store(true, Ordering::SeqCst);
+                    }
+                    if recorded.load(Ordering::SeqCst) && takes(&work).last().is_none_or(|d| settled(d, &mut sizes)) {
+                        closed.store(true, Ordering::SeqCst);
+                        kill_cs2();
+                        restore_settings();
+                        return;
+                    }
+                    thread::sleep(Duration::from_secs(1));
+                }
+            })
+        });
+        let close_game = |closer: Option<thread::JoinHandle<()>>| {
+            if let Some(c) = closer { let _ = c.join(); }
+            if !reuse && !closed.load(Ordering::SeqCst) { kill_cs2(); restore_settings(); }
+        };
         loop {
             if CANCEL.load(Ordering::SeqCst) {
                 // the render launched the game, so close it along with the render (no game when rebuilding)
                 if let Some(c) = child.as_mut() { let _ = c.kill(); }
                 ov_stop.store(true, Ordering::SeqCst);
-                if !reuse { kill_cs2(); restore_settings(); }
+                close_game(closer);
                 let _ = super::host::emit(&app, "render-error", t!("render stopped"));
                 return;
             }
@@ -2502,7 +2586,26 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                 if job.ultra && ultra_got.is_none() {
                     ultra_got = media_size(&ff, &d.join("video.mp4")).map(|(w, _)| w);
                 }
-                if finish_take(&job, &ff, d, &clip, &dst, hud, Some(lyr_dir.as_path()), &on_progress) {
+                let lights = job.light_of.get(i).copied().flatten().is_some();
+                let fps = job.src_fps;
+                if lights { step(StepId::Light, i, 0.0); }
+                match light_pre(&job, &ff, d, &clip, i, &mut studio, &|f| { step(StepId::Light, i, f); on_progress(f * 0.5) }) {
+                    Ok(Some(f)) => job.src_fps = f,
+                    Ok(None) => {}
+                    Err(_) if CANCEL.load(Ordering::SeqCst) => {}
+                    Err(e) => {
+                        log::warn!("light: clip {i}: {e}");
+                        no_light.get_or_insert(e);
+                    }
+                }
+                step_done(StepId::Light, i);
+                step(StepId::Fx, i, 0.0);
+                let after = |f: f64| { step(StepId::Fx, i, f); on_progress(if lights { 0.5 + f * 0.5 } else { f }) };
+                let done = finish_take(&job, &ff, d, &clip, &dst, hud, Some(lyr_dir.as_path()), &after);
+                job.src_fps = fps;
+                step_done(StepId::Fx, i);
+                for f in [crate::rec::light::LIT, crate::rec::light::BARE] { let _ = fs::remove_file(d.join(f)); }
+                if done {
                     made += 1;
                     done_clips.push(crate::rec::toast::ToastClip {
                         path: dst.to_string_lossy().to_string(),
@@ -2540,12 +2643,11 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
             if handled.len() >= total || (!running && handled.len() >= dirs.len()) { break; }
             thread::sleep(Duration::from_millis(250));
         }
-        // All clips recorded and merged: close the game so it doesn't get in the way of the next render.
-        // We used to leave it alone for fear of cutting the recording, but we only get here once the files
-        // are complete (stopped growing) and processed.
+        // All clips recorded and merged: close the game if it's still there, so it doesn't get in the way of the next render
         ov_stop.store(true, Ordering::SeqCst);
-        // the game is closed, so video settings changed by the Cinematic recording (MSAA) get restored
-        if !reuse { kill_cs2(); restore_settings(); }
+        // the game is closed, so video settings changed for ReShade (MSAA) get restored
+        close_game(closer);
+        if recorded.load(Ordering::SeqCst) { step_done(StepId::Rec, total - 1); }
         // the recording encoder error (if any), before the temp folder gets cleaned up
         let no_video_err = had_no_video.then(|| no_video_msg(&job, crate::rec::crash::encoder_error(&work)));
         crate::rec::crash::remove_fflogs(&work);
@@ -2557,7 +2659,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
         // The game closed (crashed) before recording finished: console.log has no end of the last clip.
         // Then the last recorded clip is cut off and the following ones weren't recorded at all. Silently
         // calling that "done" is wrong (it happened: a reel of 2 clips instead of 8 without a word).
-        let crashed = !reuse && !recording_finished(&log_tail(&console_log).unwrap_or_default(), total);
+        let crashed = !reuse && !recorded.load(Ordering::SeqCst) && !recording_finished(&log_tail(&console_log).unwrap_or_default(), total);
         // the cause from the Windows event log: which module crashed, or a GPU driver reset
         let why = if crashed { crate::rec::crash::reason(render_started, Path::new(&job.cs2)) } else { None };
         let at = handled.len().clamp(1, total);
@@ -2610,6 +2712,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
         }
         // pieces of one moment (gaps between kills cut) go back into one round clip, no transition
         let runs = group_runs(&done_info);
+        step(StepId::Join, 0, 0.0);
         if runs.iter().any(|r| r.len() >= 2) {
             let mut merged = Vec::new();
             let mut from = Vec::new();
@@ -2649,7 +2752,7 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
             let parts: Vec<PathBuf> = done_clips.iter().map(|c| PathBuf::from(&c.path)).collect();
             let reel = out.join(format!("{prefix} reel {} clips.mp4", parts.len()));
             // with a transition; if that fails (say, the GPU refused to encode) a plain merge
-            let reel_progress = |f: f64| { let _ = super::host::emit(&app, "render-progress", (((1.0 - fin - light) + fin * f) * 100.0) as f32); };
+            let reel_progress = |f: f64| { step(StepId::Join, 0, f); let _ = super::host::emit(&app, "render-progress", (((1.0 - fin - light) + fin * f) * 100.0) as f32); };
             let made_reel = reel_with_transitions(&ff, &parts, &reel, job.gpu_encoder.as_deref(), job.crf, job.edit_fx, job.pixel.sounds, &reel_progress)
                 || reel_with_transitions(&ff, &parts, &reel, None, job.crf, job.edit_fx, job.pixel.sounds, &reel_progress)
                 || concat_clips(&ff, &parts, &reel, &cache.join("reel.ffconcat"));
@@ -2677,19 +2780,22 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
             }
         }
         with_track.extend(files(&done_clips, &done_from));
+        step_done(StepId::Join, 0);
         let mut silent = false;
-        for (file, i, n) in &with_track {
+        for (k, (file, i, n)) in with_track.iter().enumerate() {
+            step(StepId::Music, 0, k as f64 / with_track.len() as f64);
             let Some(&(v, at)) = placed.clips.get(*i) else { continue };
             let (wav, all) = &placed.videos[v];
             silent |= !add_track(&ff, file, wav, at, *n == *all);
         }
         for (wav, _) in &placed.videos { let _ = fs::remove_file(wav); }
+        step_done(StepId::Music, 0);
         // the videos are complete by now: a copy that fails or is stopped takes nothing away
         let mut no_copy = false;
         if light > 0.0 {
             let videos: Vec<PathBuf> = done_clips.iter().map(|c| PathBuf::from(&c.path)).collect();
             for (k, v) in videos.iter().enumerate() {
-                let progress = |f: f64| { let _ = super::host::emit(&app, "render-progress", ((1.0 - light + light * (k as f64 + f) / videos.len() as f64) * 100.0) as f32); };
+                let progress = |f: f64| { step(StepId::Phone, 0, (k as f64 + f) / videos.len() as f64); let _ = super::host::emit(&app, "render-progress", ((1.0 - light + light * (k as f64 + f) / videos.len() as f64) * 100.0) as f32); };
                 let stop = || CANCEL.load(Ordering::SeqCst);
                 match phone_copy(&ff, v, job.fps, &stop, &progress) {
                     Some(p) => done_clips.push(crate::rec::toast::ToastClip {
@@ -2700,11 +2806,13 @@ pub fn start_render(app: super::host::Sink, mut job: Job) -> Result<(), String> 
                     None => no_copy = true,
                 }
             }
+            step_done(StepId::Phone, 0);
         }
         let _ = fs::remove_dir(&work);
         let _ = fs::remove_dir(out.join(".clipforge_tmp"));
         let _ = super::host::emit(&app, "render-progress", 100.0_f32);
         let _ = super::host::emit(&app, "render-done", out.to_string_lossy().to_string());
+        if no_light.is_some() { let _ = super::host::emit(&app, "render-warning", t!("The video is ready, but the new light couldn't be put on all clips: the graphics card didn't manage it. Close other heavy programs or pick a smaller resolution").to_string()); }
         if silent { let _ = super::host::emit(&app, "render-warning", t!("The video is ready, but the track couldn't be put into it").to_string()); }
         if no_copy { let _ = super::host::emit(&app, "render-warning", t!("The video is ready, but the light copy for the phone couldn't be made").to_string()); }
         // after render-done: it doesn't clear the error by itself, so the warning stays visible
@@ -2768,9 +2876,12 @@ mod phone_tests {
         let sink: crate::rec::host::Sink = std::sync::Arc::new(move |e| drop(tx.send(e)));
         start_render(sink, job).unwrap();
         let (mut at, mut toast) = (0.0f32, None);
+        let mut steps = None;
         while toast.is_none() {
             match rx.recv_timeout(Duration::from_secs(60)).expect("the render went silent") {
                 Ev::Progress(p) => { assert!(p >= at - 0.01, "back from {at} to {p}"); at = p; }
+                Ev::Plan(p) => steps = Some(crate::rec::steps::Steps::new(p, Instant::now())),
+                Ev::Step(id, clip, part) => steps.as_mut().unwrap().step(id, clip, part, Instant::now()),
                 Ev::Toast(t) => toast = Some(t),
                 Ev::Error(e) | Ev::Warning(e) => panic!("{e}"),
                 _ => {}
@@ -2779,6 +2890,9 @@ mod phone_tests {
         let made: Vec<String> = toast.unwrap().clips.iter().map(|c| c.name.clone()).collect();
         assert_eq!(made, ["2026-12-31 09-16-14 reel 2 clips.mp4", "2026-12-31 09-16-14 reel 2 clips (phone).mp4"]);
         assert_eq!(at, 100.0);
+        let steps = steps.unwrap();
+        assert_eq!(steps.rows.iter().map(|r| r.id).collect::<Vec<_>>(), [StepId::Prep, StepId::Fx, StepId::Join, StepId::Phone]);
+        assert!(steps.rows.iter().all(|r| r.state == crate::rec::steps::State::Done), "{steps:?}");
         let len = |n: &String| media_duration(&ff, &dir.join(n)).unwrap();
         assert!((len(&made[0]) - len(&made[1])).abs() < 0.05);
         assert_eq!(media_size(&ff, &dir.join(&made[1])).unwrap().1, 1080);
@@ -2892,6 +3006,19 @@ mod replay_voice_tests {
         assert_eq!(two.len(), 2);
         assert!(two[1].timeline.kills[1].at > 10.5 && !two[1].timeline.slow.is_empty());
         assert!((two[0].timeline.secs - out_duration(&j, &j.clips[0])).abs() < 1e-9);
+    }
+
+    #[test]
+    fn plates_of_the_talking_are_a_part_of_the_game_hud() {
+        let parts = |hud: &str, on: bool| {
+            let mut j = job(false);
+            (j.hud, j.voice_hud) = (hud.into(), on);
+            let (_, run, _) = build_cfg(&j, 60, Path::new("w"), Path::new("cfg"));
+            run.lines().find_map(|l| l.strip_prefix("mirv_pov_parts ")).map(|n| n.parse::<u32>().unwrap())
+        };
+        assert_eq!(parts("game", true), Some(16383));
+        assert_eq!(parts("game", false), Some(16367));
+        assert_eq!(parts("full", true), None);
     }
 
     #[test]

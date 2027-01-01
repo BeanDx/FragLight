@@ -754,10 +754,11 @@ dependencies = [
 
 [[package]]
 name = "clipforge-core"
-version = "0.32.0"
+version = "0.33.0"
 dependencies = [
  "base64 0.22.1",
  "bzip2",
+ "clipforge-light",
  "clipforge-transition",
  "flate2",
  "image",
@@ -777,8 +778,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "clipforge-light"
+version = "0.33.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "pollster",
+ "serde",
+ "serde_json",
+ "wgpu",
+]
+
+[[package]]
 name = "clipforge-native"
-version = "0.32.0"
+version = "0.33.0"
 dependencies = [
  "arboard",
  "bytemuck",
@@ -798,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "clipforge-transition"
-version = "0.32.0"
+version = "0.33.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -1699,6 +1712,9 @@ name = "glam"
 version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "151665d9be52f9bb40fc7966565d39666f2d1e69233571b71b87791c7e0528b3"
+dependencies = [
+ "bytemuck",
+]
 
 [[package]]
 name = "glob"

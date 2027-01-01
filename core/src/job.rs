@@ -402,6 +402,11 @@ impl Input {
         self.clip.fx.rtx && self.clip.fx.ultra
     }
 
+    /// The picture is lit anew after the recording
+    fn light(&self) -> bool {
+        self.clip.fx.light && !self.ultra() && !self.clip.fx.potato
+    }
+
     /// Job for render.rs (JSON)
     fn job(&self, demo: &str, hlae: &str, stamp: &str, clips: Vec<Value>) -> Value {
         let cs = &self.clip;
@@ -428,7 +433,7 @@ impl Input {
             "replayVoice": fx.replay_voice, "replayMark": fx.replay_mark,
             "gpuEncoder": if cs.use_gpu { self.gpu.clone() } else { None },
             "slowmo": fx.slowmo, "damage": fx.damage, "xray": fx.xray, "hideDemoUi": fx.hide_demo_ui, "potato": fx.potato,
-            "hud": fx.hud_mode(), "keys": fx.keys, "nick": self.nicks().is_some(),
+            "hud": fx.hud_mode(), "voiceHud": fx.voice_hud, "keys": fx.keys, "nick": self.nicks().is_some(),
             "pixel": { "weapons": px.weapons, "hud": px.hud, "sounds": px.sounds },
             "stamp": stamp, "music": music, "reuseLast": cfg!(test) && std::env::var("CLIPFORGE_TEST_REUSE").is_ok(),
             "killFlash": fx.kill_flash, "flashColor": fx.flash_color, "hsZoom": fx.hs_zoom,
@@ -438,7 +443,7 @@ impl Input {
             "stretch": cs.stretch && cs.aspect == "4:3",
             "merge": cs.merge.on, "keepParts": cs.merge.keep, "phone": cs.phone,
             "partsDir": null,
-            "reshade": fx.rtx, "ultra": self.ultra(),
+            "reshade": self.ultra(), "ultra": self.ultra(), "rain": self.light() && fx.rain,
         })
     }
 
@@ -495,8 +500,8 @@ pub fn check(inp: &Input) -> Result<Vec<Issue>, String> {
     let ultra = inp.ultra();
     let rec_fps = cs.fps * cs.rec_mult();
     let mult = if cs.fx.cam_victim { 1.6 } else { 1.0 };
-    // lyrics in the map: the picture without the interface and the depth are recorded too
-    let mult = if cs.fx.edit_fx && cs.fx.edit_words && cs.music.is_some() { mult * 2.4 } else { mult };
+    // lyrics in the map and the new light: the picture without the interface and the depth are recorded too
+    let mult = if inp.light() || cs.fx.edit_fx && cs.fx.edit_words && cs.music.is_some() { mult * 2.4 } else { mult };
     let len = |c: &Value| (c["end"].as_f64().unwrap_or(0.0) - c["start"].as_f64().unwrap_or(0.0)) / TICK;
     let secs: f64 = clips.iter().map(len).sum::<f64>() * mult;
     let max_clip = clips.iter().map(len).fold(0.0, f64::max) * mult;
@@ -545,6 +550,13 @@ pub fn cs2_running() -> bool {
 pub fn start(inp: Input, sink: Sink, stage: &dyn Fn(String), stop: &AtomicBool) -> Result<(), String> {
     let stopped = || if stop.load(Ordering::SeqCst) { Err(t!("render stopped").to_string()) } else { Ok(()) };
     let (mut clips, src) = clips(&inp)?;
+    {
+        use crate::rec::steps::{Parts, Plan, joins};
+        let secs = clips.iter().map(|c| (c["end"].as_f64().unwrap_or(0.0) - c["start"].as_f64().unwrap_or(0.0)).max(0.0) / TICK).collect();
+        let groups: Vec<Option<u32>> = clips.iter().map(|c| c["group"].as_u64().map(|g| g as u32)).collect();
+        let parts = Parts { reuse: false, light: inp.light(), join: joins(&groups, inp.clip.merge.on), music: inp.clip.music.is_some(), phone: inp.clip.phone };
+        sink(crate::rec::host::Ev::Plan(Plan::new(secs, parts)));
+    }
     stage(t!("checking HLAE...").into());
     let hlae = crate::rec::hlae::ensure_hlae(sink.clone(), inp.hlae.clone()).unwrap_or_else(|_| inp.hlae.clone());
     stopped()?;
@@ -574,7 +586,7 @@ pub fn start(inp: Input, sink: Sink, stage: &dyn Fn(String), stop: &AtomicBool) 
         }
     };
     stopped()?;
-    if inp.clip.fx.rtx {
+    if inp.ultra() {
         stage(t!("preparing ReShade...").into());
         crate::rec::reshade::ensure_reshade(sink.clone())?;
         stopped()?;
@@ -584,6 +596,30 @@ pub fn start(inp: Input, sink: Sink, stage: &dyn Fn(String), stop: &AtomicBool) 
     if inp.clip.fx.pixel {
         // the job below takes the music from there
         crate::rec::terraria::unpack();
+    }
+    // the new light: the map, its sun and what burns and shoots in the demos
+    let (mut lights, mut light_of) = (Vec::new(), vec![Value::Null; clips.len()]);
+    if inp.light() {
+        let mut known: Vec<&str> = Vec::new();
+        for (si, so) in inp.sources.iter().enumerate() {
+            stopped()?;
+            if !src.contains(&si) || known.contains(&so.demo.as_str()) {
+                continue;
+            }
+            known.push(&so.demo);
+            stage(t!("preparing the light...").into());
+            match crate::rec::light::scene(&inp.cs2, &so.demo, &|st| stage(st.to_string())) {
+                Ok(s) => {
+                    for (l, _) in light_of.iter_mut().zip(&src).filter(|(_, k)| inp.sources[**k].demo == so.demo) {
+                        *l = json!(lights.len());
+                    }
+                    lights.push(s);
+                }
+                Err(e) => {
+                    let _ = crate::rec::host::emit(&sink, "render-warning", t!("No new light for the clips of this map, they come as in the game: {e}", e));
+                }
+            }
+        }
     }
     let stamp = stamp();
     let work = PathBuf::from(&inp.out).join(".clipforge_tmp").join(&stamp);
@@ -772,6 +808,8 @@ pub fn start(inp: Input, sink: Sink, stage: &dyn Fn(String), stop: &AtomicBool) 
     stage(String::new());
     let mut job = inp.job(&demo, &hlae, &stamp, clips);
     job["track"] = track;
+    job["lights"] = serde_json::to_value(&lights).unwrap_or_default();
+    job["lightOf"] = json!(light_of);
     let job = serde_json::from_value(job).map_err(|e| t!("render job: {e}", e))?;
     crate::rec::render::start_render(sink, job)
 }
@@ -806,6 +844,7 @@ mod tests {
             clip.fx.hud = hud.into();
             clip.fx.cam_victim = std::env::var("CLIPFORGE_TEST_REPLAY").is_ok();
             clip.fx.voice_tail = false;
+            clip.fx.voice_hud = std::env::var("CLIPFORGE_TEST_NO_PLATES").is_err();
             clip.voice = std::env::var("CLIPFORGE_TEST_VOICE").unwrap_or(clip.voice);
             clip.merge.on = true;
             clip.phone = std::env::var("CLIPFORGE_TEST_PHONE").is_ok();

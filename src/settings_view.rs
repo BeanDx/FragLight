@@ -503,10 +503,17 @@ impl App {
 
     /// Toggle switch: a track with a knob that slides smoothly
     pub(crate) fn switch<'a>(&self, id: u8, on: bool, label: &'a str, hint: &'a str, msg: Msg) -> Element<'a, Msg> {
-        let t = self.hover.get(&H::Switch(id)).map_or(if on { 1.0 } else { 0.0 }, |tw| tw.value(self.now));
+        self.switch_live(id, on, label, hint, 1.0, None, msg)
+    }
+
+    /// `live` 0: the switch does nothing right now, so it is grey and off, and `instead` stands next to it
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn switch_live<'a>(&self, id: u8, on: bool, label: &'a str, hint: &'a str, live: f32, instead: Option<Element<'a, Msg>>, msg: Msg) -> Element<'a, Msg> {
+        let t = live * self.hover.get(&H::Switch(id)).map_or(if on { 1.0 } else { 0.0 }, |tw| tw.value(self.now));
         let hid = H::Set(100 + id as u16);
-        let h = self.hv(hid);
-        let knob_c = mix(col(DIM), col(TEAL), t);
+        let h = self.hv(hid) * live;
+        let dull = 0.4 + 0.6 * live;
+        let knob_c = fade(mix(col(DIM), col(TEAL), t), dull);
         let knob = container(Space::new()).width(12).height(12).style(move |_| container::Style {
             background: Some(Background::Color(knob_c)),
             border: Border { radius: 6.0.into(), ..Default::default() },
@@ -514,18 +521,19 @@ impl App {
             ..Default::default()
         });
         let track = container(row![Space::new().width(22.0 * t), knob]).padding(3).width(42).style(move |_| container::Style {
-            border: Border { color: mix(mix(col(LINE_HI), col(0x50505c), h), col(TEAL), t), width: 1.0, radius: 10.0.into() },
+            border: Border { color: fade(mix(mix(col(LINE_HI), col(0x50505c), h), col(TEAL), t), dull), width: 1.0, radius: 10.0.into() },
             background: Some(Background::Color(fade(col(TEAL), 0.08 * t))),
             ..Default::default()
         });
         let body = row![
-            column![text(label).font(UI_M).size(14).color(col(TEXT)), text(hint).size(12.5).color(col(DIM))].spacing(3).width(Length::Fill),
+            column![text(label).font(UI_M).size(14).color(fade(col(TEXT), dull)), text(hint).size(12.5).color(col(DIM))].spacing(3).width(Length::Fill),
+            instead,
             track,
         ]
         .spacing(16)
         .align_y(iced::Alignment::Center)
         .padding([8, 0]);
-        hoverable(body, hid, msg)
+        if live > 0.5 { hoverable(body, hid, msg) } else { body.into() }
     }
 }
 

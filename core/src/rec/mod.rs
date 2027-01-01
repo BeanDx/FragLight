@@ -4,6 +4,7 @@ pub mod display;
 pub mod ffmpeg;
 pub mod hlae;
 pub mod host;
+pub mod light;
 pub mod music;
 pub mod overlay;
 pub mod pixel;
@@ -12,6 +13,7 @@ pub mod preflight;
 pub mod render;
 pub mod reshade;
 pub mod sky;
+pub mod steps;
 pub mod terraria;
 pub mod toast;
 

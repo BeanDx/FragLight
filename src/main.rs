@@ -21,6 +21,7 @@ mod hud_view;
 mod lobby;
 mod settings_view;
 mod setup_view;
+mod ultra_view;
 mod update_view;
 mod reorder;
 mod reveal;
@@ -31,6 +32,7 @@ mod overlay;
 mod pixel_view;
 mod player;
 mod profile_view;
+mod render_steps;
 mod render_view;
 mod s3d;
 mod s3d_gpu;
@@ -39,6 +41,7 @@ mod s3d_model;
 mod s3d_voice;
 mod skins_view;
 mod studio;
+mod stick;
 mod style_peek;
 mod sys;
 mod toast;
@@ -294,6 +297,9 @@ struct App {
     hover: HashMap<H, Tween>,
     /// transitions driven by the view itself (selection, expanding blocks): (kind, id) → tween
     eased: std::cell::RefCell<HashMap<(u8, H), Tween>>,
+    /// the way from the Sound step to the cards of the HUD
+    hud_jump: hud_view::Jump,
+    ultra: ultra_view::Ultra,
     /// last user action: a few frames after it let the view start its transitions
     poke: Instant,
     home: HomeData,
@@ -358,6 +364,8 @@ impl App {
             ink_y: Tween::new(tab_y(tab), 0.32, anim::INK),
             hover: HashMap::new(),
             eased: Default::default(),
+            hud_jump: Default::default(),
+            ultra: Default::default(),
             poke: now,
             view: home::View::new(&home.history),
             home,
@@ -482,6 +490,7 @@ impl App {
             || anim::secs(self.fx.kill_at, n) < 0.8
             || self.fx.seen.values().any(|t| anim::secs(*t, n) < 0.5)
             || self.subnav_busy()
+            || self.hud_jump.busy(n)
             || self.setup_busy()
             || anim::secs(self.poke, n) < 0.12
             || self.eased.borrow().values().any(|t| t.busy(n))
@@ -527,9 +536,9 @@ impl App {
             Msg::Frame(t) => {
                 self.now = t;
                 if self.tab == tab::SETTINGS {
-                    return Task::batch([self.s3d_frame(t), self.subnav_frame()]);
+                    return Task::batch([self.s3d_frame(t), self.subnav_frame(), self.hud_jump_frame()]);
                 }
-                return self.s3d_frame(t);
+                return Task::batch([self.s3d_frame(t), self.hud_jump_frame()]);
             }
             Msg::Sample(_) => {
                 self.now = Instant::now();
@@ -870,7 +879,8 @@ impl App {
                 .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(10).scroller_width(6).margin(2)))
                 .height(Length::Fill)
                 .style(scroll_style), SCROLL_ID)
-            .on_move(settings_move),
+            .on_move(settings_move)
+            .on_wheel(self.hud_jump.moving().then_some(Msg::Clip(studio::CMsg::HudStop))),
         // a draggable strip along the top of the window, window buttons on the right
             mouse_area(container(Space::new()).width(Length::Fill).height(30)).on_press(Msg::Drag).on_double_click(Msg::Max),
             container(self.win_controls()).width(Length::Fill).align_x(iced::Alignment::End).padding(Padding { top: 8.0, right: 10.0, ..Padding::ZERO }),

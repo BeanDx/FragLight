@@ -35,6 +35,7 @@ const HV_GFX: u32 = 70; // +i
 // 80..84: HUD cards (hud_view.rs)
 const HV_FLASH: u32 = 90; // +i
 const HV_VOICE: u32 = 100; // +i
+const HV_PICK_HUD: u32 = 110;
 
 /// Fx flags that are toggled by switches
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +52,8 @@ pub enum FxFlag {
     ReplayVoice,
     VoiceTail,
     Nick,
+    VoiceHud,
+    Rain,
 }
 
 impl FxFlag {
@@ -68,6 +71,8 @@ impl FxFlag {
             FxFlag::ReplayVoice => f.replay_voice,
             FxFlag::VoiceTail => f.voice_tail,
             FxFlag::Nick => f.nick,
+            FxFlag::VoiceHud => f.voice_hud,
+            FxFlag::Rain => f.rain,
         }
     }
     fn set(self, f: &mut clip::Fx, v: bool) {
@@ -84,6 +89,8 @@ impl FxFlag {
             FxFlag::ReplayVoice => &mut f.replay_voice,
             FxFlag::VoiceTail => &mut f.voice_tail,
             FxFlag::Nick => &mut f.nick,
+            FxFlag::VoiceHud => &mut f.voice_hud,
+            FxFlag::Rain => &mut f.rain,
         } = v;
     }
     fn sw(self) -> u8 {
@@ -94,13 +101,13 @@ impl FxFlag {
 /// Recording graphics: id, name, caption, badge (all translated where drawn)
 const GFX: [(&str, &str, &str, &str); 4] = [
     ("game", "As in game", "no processing · fastest", ""),
-    ("cine", "Cinematic look", "shadows, bounce light, reflections, film color", ""),
+    ("light", "New light", "sun, lamps, fire, real shadows", ""),
     ("ultra", "Max quality", "2x resolution · no grain or jaggies", "MAX"),
     ("potato", "Potato", "no lighting or shadows", "LOL"),
 ];
 const GFX_HELP: [&str; 4] = [
     "The game is recorded as is, without ReShade. Fastest render.",
-    "Like the Cinematic preset: the game is recorded through ReShade with depth-based effects: soft shadows in corners, colored bounce light from walls, reflections on floors and glass, glow and film color. Bright and moody, but walls can get grainy.",
+    "I light the recording anew: the sun of the map with real shadows, clouds, haze and rays between the houses, lamps, and light from fire, blasts and shots. The game itself is recorded as usual. Takes more time: a 10-second moment about a minute longer. The first time on a map I also prepare its shadows.",
     "The cleanest picture: the game is recorded at twice the needed size and scaled down when assembled, so no jaggies, sharper textures, averaged noise. ReShade uses its own grain-free preset. Needs a virtual resolution above your screen's (AMD VSR or NVIDIA DSR).",
     "The meme highlight look: no lighting or shadows, blurry textures. Only on while recording, your CS2 settings stay as they are.",
 ];
@@ -111,7 +118,9 @@ fn gfx_of(f: &clip::Fx) -> &'static str {
     if f.potato {
         "potato"
     } else if f.rtx {
-        if f.ultra { "ultra" } else { "cine" }
+        "ultra"
+    } else if f.light {
+        "light"
     } else {
         "game"
     }
@@ -120,6 +129,13 @@ fn gfx_of(f: &clip::Fx) -> &'static str {
 #[derive(Debug, Clone)]
 pub enum CMsg {
     Step(usize),
+    /// to the cards of the HUD in the Effects step
+    FindHud,
+    HudPlace(crate::hud_view::Place),
+    HudStop,
+    /// what this PC needs for Max quality
+    UltraAsk,
+    UltraGot(u32, clipforge_core::rec::display::UltraCheck),
     Gpu(Option<String>),
     Aspect(&'static str),
     Res(&'static str),
@@ -184,7 +200,22 @@ impl App {
                 self.shown = self.now;
                 let top = iced::widget::operation::snap_to(crate::SCROLL_ID, iced::widget::scrollable::RelativeOffset::START);
                 self.mus.leave();
-                return Task::batch([top, self.sk_sync(), self.music_enter()]);
+                let ultra = if self.demo.step == 2 { self.ultra_ask() } else { Task::none() };
+                return Task::batch([top, self.sk_sync(), self.music_enter(), ultra]);
+            }
+            CMsg::FindHud => return Task::batch([self.clip_update(CMsg::Step(2)), crate::hud_view::find()]),
+            CMsg::HudPlace(p) => {
+                self.hud_jump.start(p, self.now);
+                return Task::none();
+            }
+            CMsg::UltraAsk => return self.ultra_ask(),
+            CMsg::UltraGot(req, c) => {
+                self.ultra_got(req, c);
+                return Task::none();
+            }
+            CMsg::HudStop => {
+                self.hud_jump.stop();
+                return Task::none();
             }
             CMsg::Gpu(g) => {
                 self.gpu = Some(g);
@@ -242,9 +273,12 @@ impl App {
                 sw = Some((flag.sw(), on));
             }
             CMsg::Gfx(id) => {
-                c.fx.rtx = id == "cine" || id == "ultra";
+                c.fx.rtx = id == "ultra";
                 c.fx.ultra = id == "ultra";
+                c.fx.light = id == "light";
                 c.fx.potato = id == "potato";
+                self.save_clip(None);
+                return self.ultra_ask();
             }
             CMsg::Hud(id) => c.fx.hud = id.into(),
             CMsg::Flash(id) => c.fx.flash_color = id.into(),
@@ -294,8 +328,9 @@ impl App {
                     &[
                         (fx.pixel, t!("pixel world")),
                         (fx.potato, t!("potato")),
-                        (fx.rtx && !fx.ultra, t!("cinematic look")),
-                        (fx.rtx && fx.ultra, t!("max quality")),
+                        (gfx_of(fx) == "ultra", t!("max quality")),
+                        (gfx_of(fx) == "light", t!("new light")),
+                        (gfx_of(fx) == "light" && fx.rain, t!("after rain")),
                         (fx.slowmo, "slow-mo"),
                         (fx.damage, t!("damage")),
                         (fx.kill_flash, t!("flash")),
@@ -641,9 +676,14 @@ impl App {
             .collect();
         let gi = GFX.iter().position(|g| g.0 == gfx).unwrap_or(0);
         let gfx_block = column![
-            sub(t!("graphics"), t!("How the game itself looks in the recording. Cinematic look and Max quality record through ReShade, which downloads on the first render (~10 MB).")),
-            crate::equal::equal(cards, 8.0),
+            sub(t!("graphics"), t!("How the game itself looks in the recording. Point at New light to see it move. Max quality records through ReShade, which downloads on the first render (~10 MB).")),
+            self.peek_over(crate::equal::equal(cards, 8.0), vec![None, Some((crate::style_peek::REAL_LIGHT, t!("New light"), t!("On the left of the line it's as in the game, on the right the new light"))), None, None]),
             text(clipforge_core::i18n::tr(GFX_HELP[gi])).size(12.5).color(col(DIM)),
+            self.under(H::Switch(252), gfx == "light", self.peek_over(
+                row![self.fx_switch(FxFlag::Rain, t!("After rain"), t!("Wet floors and puddles with reflections under the open sky, dry under roofs"))],
+                vec![Some((crate::style_peek::AFTER_RAIN, t!("After rain"), t!("On the left of the line it's dry, on the right it has rained")))],
+            )),
+            self.under(H::Switch(251), gfx == "ultra", self.ultra_panel()),
         ]
         .spacing(10);
 
@@ -687,7 +727,7 @@ impl App {
         .spacing(10);
         let toggles = crate::equal::equal(vec![left.into(), right.into()], 32.0);
 
-        let hud: Element<Msg> = if fx.pixel_parts().hud { crate::pixel_view::hud_note() } else { column![self.hud_cards(), text(self.hud_help()).size(12.5).color(col(DIM))].spacing(10).into() };
+        let hud: Element<Msg> = if fx.pixel_parts().hud { crate::pixel_view::hud_note(self.hud_jump.glow(self.now)) } else { column![self.hud_cards(), text(self.hud_help()).size(12.5).color(col(DIM))].spacing(10).into() };
         let hud_block = column![
             sub(t!("HUD in the video"), t!("What is on the screen in the video. Point at a picture to see it bigger.")),
             hud,
@@ -696,7 +736,7 @@ impl App {
         ]
         .spacing(10);
 
-        let body = column![gfx_block, sep(), toggles, sep(), hud_block].spacing(18);
+        let body = column![gfx_block, sep(), toggles, sep(), container(hud_block).id(crate::hud_view::HUD_ID)].spacing(18);
         column![self.look_cards(), self.card(t!("Effects"), self.step_sum(2), body, Length::Fill)].spacing(16).into()
     }
 
@@ -733,9 +773,18 @@ impl App {
                 range_field(t!("Time at spawn, s"), c.tail_secs, clip::TAIL_SECS.0..=clip::TAIL_SECS.1, 1, |v| Msg::Clip(CMsg::Tail(v))),
             ),
         ];
+        // drawn by the game itself, and only in the HUD of a player
+        let game_hud = c.fx.hud_mode() == "game";
+        let live = self.ease((2, H::Switch(FxFlag::VoiceHud.sw())), game_hud, 0.25);
+        let (hint, pick) = if game_hud {
+            (t!("Bottom left, as in CS2 itself: avatar and name while somebody talks"), None)
+        } else {
+            (t!("Works only with the \"As in game\" HUD"), Some(self.pill(H::St(HV_PICK_HUD), t!("Pick the HUD"), false, Msg::Clip(CMsg::FindHud))))
+        };
+        let plates = self.switch_live(FxFlag::VoiceHud.sw(), c.fx.voice_hud, t!("Show who is talking"), hint, live, pick, Msg::Clip(CMsg::Fx(FxFlag::VoiceHud, !c.fx.voice_hud)));
         let body = column![
             sub(t!("voice chat"), t!("Whose voices from the demo go into the clip audio: nobody, everyone, only your team or only the enemies.")),
-            column![voices, self.under(H::Switch(250), c.voice != "none", tail)],
+            column![voices, self.under(H::Switch(250), c.voice != "none", column![plates, tail])],
         ]
         .spacing(10);
         column![self.music_card(), self.card(t!("Voices"), voice_sum(&c.voice).into(), body, Length::Fill)].spacing(16).into()

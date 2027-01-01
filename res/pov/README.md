@@ -14,9 +14,19 @@ clipforge-parts.patch:
   visibility flag five times, and forcing the 5th one false sends it down the "does the local player
   see this one" path, which in a demo crashes the game with "OnPreDataUpdate: missing ent 1". Only the
   first four are forced now; they alone hide enemy health, money and equipment.
+- the voice HUD (bit 16) is written anew for CS2 1.42, the game draws the plates (speaker icon, avatar,
+  name) of whoever is talking. client.dll passes the engine no place for the voice level when a demo is
+  played, so nobody counts as talking; the hook passes one and hands the level to the HUD. It sits behind
+  the check of `tv_listen_voice_indices`, so exactly the players who are heard get a plate, and the voice
+  itself is played as before. Making `IsPlayingDemo` false there, as in the PR, would send the voice
+  through the live buffer, which waits by the real clock and not by the clock of the recording.
+  Two patterns in MirvPovVoice.cpp; when one is gone after a game update the console says
+  `[mirv_pov_voice_hud] voice HUD patterns or hooks not available` and only the plates are missing.
+  The bit is asked all the time, not only when `mirv_pov true` sets the hooks: the switch "Show who is
+  talking" in the app sends the mask without it.
 
-Sound circles, flash HUD, radar bomb icon, voice HUD and scoreboard sync find no patterns on CS2 1.42
-and stay inactive. Player HUD, radar, team bar, TeamID and hit sounds work, including demo_gototick
+Sound circles, flash HUD, radar bomb icon and scoreboard sync find no patterns on CS2 1.42 and stay
+inactive. Player HUD, radar, team bar, TeamID and hit sounds work, including demo_gototick
 back and forth and demo_timescale 4.
 
 Rebuild:
