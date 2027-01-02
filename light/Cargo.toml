@@ -1,6 +1,6 @@
 [package]
 name = "clipforge-light"
-version = "0.33.0"
+version = "0.34.0"
 edition = "2024"
 
 # Lights a recording of CS2 anew: sun, lamps, fire and shots with real shadows of the map, clouds, haze, and puddles

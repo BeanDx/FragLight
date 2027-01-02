@@ -95,6 +95,67 @@ index 3b259c8..39a496b 100644
  void MirvPov_OnGameEvent(SOURCESDK::CS2::IGameEvent * event);
  void MirvPov_OnPanoramaDllLoaded(HMODULE panoramaDll);
  void MirvPov_OnPanoramaLayoutFileLoaded(const char * filePath);
+diff --git a/AfxHookSource2/MirvPovRadar.cpp b/AfxHookSource2/MirvPovRadar.cpp
+index da3f504..e433187 100644
+--- a/AfxHookSource2/MirvPovRadar.cpp
++++ b/AfxHookSource2/MirvPovRadar.cpp
+@@ -846,23 +846,25 @@ bool RemoveRadarDetours()
+     return true;
+ }
+ 
++// Every patch stands on its own: a pattern gone after a game update must not take
++// the teammates off the radar together with itself.
+ bool ApplyRadarPresentationPatches(HMODULE clientDll)
+ {
+-    bool result = true;
+-    result = PatchPovTeamVisibilityDecision(clientDll) && result;
+-    result = PatchCompetitiveColorPath(clientDll) && result;
+-    result = PatchCompetitiveTeamColor(
++    bool any = false;
++    any = PatchPovTeamVisibilityDecision(clientDll) || any;
++    any = PatchCompetitiveColorPath(clientDll) || any;
++    any = PatchCompetitiveTeamColor(
+         clientDll,
+         g_RadarTCompetitiveColorPatch,
+         "E8 ?? ?? ?? ?? 41 3B C5 0F 85 ?? ?? ?? ?? F6 86",
+-        2) && result;
+-    result = PatchCompetitiveTeamColor(
++        2) || any;
++    any = PatchCompetitiveTeamColor(
+         clientDll,
+         g_RadarCtCompetitiveColorPatch,
+         "E8 ?? ?? ?? ?? 83 F8 03 75 ?? 8B D3",
+-        3) && result;
+-    result = PatchEnemyColor(clientDll) && result;
+-    return result;
++        3) || any;
++    any = PatchEnemyColor(clientDll) || any;
++    return any;
+ }
+ 
+ bool RemoveRadarPresentationPatches()
+@@ -878,16 +880,12 @@ bool RemoveRadarPresentationPatches()
+ 
+ bool ApplyRadarBackend(HMODULE clientDll)
+ {
+-    RadarNativeTargets targets;
+-    if(!ResolveRadarNativeTargets(clientDll, targets)) return false;
++    bool players = ApplyRadarPresentationPatches(clientDll);
+ 
+-    bool result = ApplyRadarPresentationPatches(clientDll);
+-    result = result && AttachRadarDetours(targets);
+-    if(!result) {
+-        RemoveRadarDetours();
+-        RemoveRadarPresentationPatches();
+-    }
+-    return result;
++    // The color of the bomb icon and the relation of the players: not found on CS2 1.42
++    RadarNativeTargets targets;
++    bool package = ResolveRadarNativeTargets(clientDll, targets) && AttachRadarDetours(targets);
++    return players || package;
+ }
+ 
+ bool RemoveRadarBackend()
 diff --git a/AfxHookSource2/MirvPovTeamHealth.cpp b/AfxHookSource2/MirvPovTeamHealth.cpp
 index 9ef6c82..074e6c2 100644
 --- a/AfxHookSource2/MirvPovTeamHealth.cpp

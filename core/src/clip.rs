@@ -49,11 +49,19 @@ pub struct Fx {
     pub pixel_sounds: bool,
     /// 0: no music, otherwise the track number
     pub pixel_track: u32,
+    /// who gets another model (rec/actors.rs): none, enemies, mates, all
+    pub actors_who: String,
+    /// and which one: wheelchair, fat, thin, bike, mix
+    pub actors_look: String,
 }
 
 impl Fx {
+    /// Some players get another model
+    pub fn dressed(&self) -> bool {
+        matches!(self.actors_who.as_str(), "enemies" | "mates" | "all")
+    }
     pub fn pixel_parts(&self) -> crate::rec::pixel::Parts {
-        crate::rec::pixel::Parts { weapons: self.pixel && self.pixel_weapons, hud: self.pixel && self.pixel_hud, sounds: self.pixel && self.pixel_sounds }
+        crate::rec::pixel::Parts { weapons: self.pixel && self.pixel_weapons, hud: self.pixel && self.pixel_hud, sounds: self.pixel && self.pixel_sounds, actors: self.dressed() }
     }
     /// HUD of the recording: the pixel one is drawn over the game's own full HUD
     /// The spectator panel says whose moment it is, every other HUD doesn't
@@ -101,6 +109,8 @@ impl Default for Fx {
             pixel_hud: true,
             pixel_sounds: true,
             pixel_track: 1,
+            actors_who: "none".into(),
+            actors_look: "wheelchair".into(),
         }
     }
 }
@@ -198,7 +208,7 @@ impl Default for ClipSettings {
             cut_gaps: true,
             tail_secs: 4,
             music: None,
-            music_vol: 0.7,
+            music_vol: 0.45,
         }
     }
 }

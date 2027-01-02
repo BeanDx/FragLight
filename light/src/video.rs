@@ -130,7 +130,7 @@ impl Light {
             let to = want(&clean[..(self.w * self.h) as usize]);
             let before = old.filter(|(c, _)| !jumped(c, &cam));
             eye = if before.is_none() { to } else { eye + (to - eye) * (dt / 0.6).min(1.0) };
-            let (u, lights, puffs) = self.numbers(&cam, first.time, n, i.events, eye, before.map(|(_, vp)| (vp, 1.0 - (-dt / 0.25).exp())));
+            let (u, lights, puffs) = self.numbers(&cam, first.time, n, i.events, eye, (dt, before.map(|(_, vp)| vp)));
             old = Some((cam, u.vp));
             if let Some(v) = self.gpu.frame(&u, &lights, &puffs, &clean, &screen, &depth)? {
                 put(v)?;

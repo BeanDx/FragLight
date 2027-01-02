@@ -16,7 +16,7 @@ struct U {
     mir_vp: mat4x4f,  // the camera under that floor, looking up
     rain_vp: mat4x4f, // from the sky straight down
     prev_vp: mat4x4f, // the camera of the frame before
-    f: vec4f,     // may there be smoke or dust that the list of smokes does not know, -, -, -
+    f: vec4f,     // may there be smoke or dust that the list of smokes does not know, seconds since the frame before, how long a shadow may be missing, -
 }
 @group(0) @binding(0) var<uniform> u: U;
 

@@ -4,14 +4,16 @@
 // The CS:GO tab shows the same list, with a replacement for every skin that CS:GO doesn't have.
 use crate::{App, H, Msg, blocking, ca, col, fade, mix, white};
 use crate::{ACC, DIM, LINE, LINE_HI, MONO, MONO_B, TEXT, UI_M, WARN};
+use crate::studio::CMsg;
 use clipforge_core::csgo::looks;
+use clipforge_core::i18n::tr;
 use clipforge_core::skincat::{self, Catalog, Choice, Chosen, Skin};
 use clipforge_core::skins::{Item, Scan};
 use iced::widget::{Space, column, container, image, mouse_area, opaque, row, scrollable, slider, space, text, text_input};
 use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Task, Vector, mouse};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 // hover ids: H::Sk(..)
 const HV_ROW: u32 = 0; // + row*4 + button
@@ -24,6 +26,38 @@ const HV_SCAN: u32 = 903;
 const HV_ALL: u32 = 904;
 const HV_ALL_SKINS: u32 = 905;
 const HV_TGT: u32 = 3000; // +i
+const HV_ACTOR: u32 = 910; // +i
+const HV_LOOK: u32 = 920; // +i
+
+/// Who gets another model: id, name, what it means
+const WHO: [(&str, &str, &str); 4] = [
+    ("none", "As in demo", "Everyone looks the way they did in the match"),
+    ("enemies", "Enemies", "Everyone who plays against the player of the moment"),
+    ("mates", "Teammates", "The player's own team"),
+    ("all", "Everyone", "Both teams"),
+];
+/// The models: id, name, what it is, a word for the summary
+const LOOKS: [(&str, &str, &str, &str); 5] = [
+    ("wheelchair", "In a wheelchair", "the wheels turn, and it falls together with the body", "wheelchairs"),
+    ("bike", "On a kids' bike", "knees by the ears, the pedals turn", "on bikes"),
+    ("fat", "Mega fat", "a belly the size of a barrel", "fat ones"),
+    ("thin", "Skinny", "skin and bones", "skinny ones"),
+    ("mix", "All of them", "a different one for each player", "all kinds"),
+];
+static LOOK_PICS: LazyLock<Vec<image::Handle>> = LazyLock::new(|| {
+    let files: [&'static [u8]; 5] = [
+        include_bytes!("../assets/actor_wheelchair.jpg"),
+        include_bytes!("../assets/actor_bike.jpg"),
+        include_bytes!("../assets/actor_fat.jpg"),
+        include_bytes!("../assets/actor_thin.jpg"),
+        include_bytes!("../assets/actor_mix.jpg"),
+    ];
+    files.into_iter().map(image::Handle::from_bytes).collect()
+});
+
+pub(crate) fn look_sum(id: &str) -> &'static str {
+    tr(LOOKS.iter().find(|l| l.0 == id).unwrap_or(&LOOKS[0]).3)
+}
 
 /// What the picker is changing
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -578,7 +612,25 @@ impl App {
         let intro = text(t!("Which weapons the player holds in the picked clips: only what ends up on screen is worth changing. The knife and gloves are always available. Skins change only in the recording, the demo stays as it was.")).size(12.5).color(col(DIM));
         let targets = self.sk_targets();
         let body = self.sk_items(self.sk_demos(column![intro].spacing(12), &targets), targets.is_empty());
-        self.card(t!("Skins"), sum, body, Length::Fill)
+        column![self.actors_card(), self.card(t!("Skins"), sum, body, Length::Fill)].spacing(16).into()
+    }
+
+    /// Other models for the players
+    fn actors_card(&self) -> Element<'_, Msg> {
+        let fx = &self.clip.fx;
+        let on = fx.dressed();
+        let (now, _, hint) = WHO.iter().find(|w| w.0 == fx.actors_who).unwrap_or(&WHO[0]);
+        let who = row(WHO.iter().enumerate().map(|(i, w)| self.pill(H::Sk(HV_ACTOR + i as u32), tr(w.1), w.0 == *now, Msg::Clip(CMsg::Actors(w.0))))).spacing(6);
+        let looks = LOOKS.iter().zip(LOOK_PICS.iter()).enumerate().map(|(i, (l, pic))| {
+            self.pic_card(H::Sk(HV_LOOK + i as u32), pic.clone(), 1.45, tr(l.1), tr(l.2), on && fx.actors_look == l.0, 0.0, Msg::Clip(CMsg::ActorsLook(l.0)))
+        });
+        let body = column![
+            text(t!("Changes how the players look in the video. They move as they did and are as tall, the head is where it was, so shots land right. Only in the recording, the demo stays as it was.")).size(12.5).color(col(DIM)),
+            row![who, text(tr(hint)).size(12.5).color(if on { col(TEXT) } else { col(DIM) })].spacing(14).align_y(iced::Alignment::Center),
+            crate::equal::equal(looks.collect(), 10.0),
+        ]
+        .spacing(12);
+        self.card(t!("Player models"), if on { look_sum(&fx.actors_look) } else { t!("as in demo") }.into(), body, Length::Fill)
     }
 
     /// With several players or demos: whose skins the list shows, and buttons that give them all the same
@@ -828,4 +880,61 @@ impl App {
 
 fn status<'a>(t: &'a str) -> Element<'a, Msg> {
     container(text(t).size(13).color(col(DIM))).padding([10, 4]).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::advanced::renderer::{Headless, Style};
+    use iced::{Event, Point, Size};
+    use iced_runtime::user_interface::{Cache, UserInterface};
+    use std::time::Duration;
+
+    /// Every model and everyone who can get it can be clicked, and the step says so in its summary.
+    /// CLIPFORGE_PAGE=<png> also saves a picture of the page
+    #[test]
+    fn player_models_are_picked() {
+        let mut app = App::new().0;
+        app.clip = Default::default();
+        for f in crate::FONTS {
+            iced::advanced::graphics::text::font_system().write().unwrap().load_font(std::borrow::Cow::Borrowed(f));
+        }
+        let mut r = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(crate::UI, 14.0.into(), Some("tiny-skia"))).unwrap();
+        let (w, h) = (1100u32, 560u32);
+        let size = Size::new(w as f32, h as f32);
+        let mut ui = UserInterface::build(app.skins_step(), size, Cache::new(), &mut r);
+        let mut picks = [std::collections::BTreeSet::new(), Default::default()];
+        for y in (6..h).step_by(10) {
+            for x in (6..w).step_by(16) {
+                let at = Point::new(x as f32, y as f32);
+                let mut out = Vec::new();
+                for e in [mouse::Event::CursorMoved { position: at }, mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)] {
+                    ui.update(&[Event::Mouse(e)], mouse::Cursor::Available(at), &mut r, &mut iced::advanced::clipboard::Null, &mut out);
+                }
+                for m in out {
+                    match m {
+                        Msg::Clip(CMsg::Actors(id)) => drop(picks[0].insert(id)),
+                        Msg::Clip(CMsg::ActorsLook(id)) => drop(picks[1].insert(id)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        drop(ui);
+        assert_eq!(picks.map(|p| p.into_iter().collect::<Vec<_>>()), [vec!["all", "enemies", "mates", "none"], vec!["bike", "fat", "mix", "thin", "wheelchair"]]);
+        assert!(clipforge_core::rec::actors::LOOKS.iter().chain([&clipforge_core::rec::actors::MIX]).all(|l| LOOKS.iter().any(|m| m.0 == *l)));
+        assert_eq!(app.step_sum(5), t!("as in demo"));
+        app.clip.fx.actors_who = "enemies".into();
+        app.clip.fx.actors_look = "fat".into();
+        assert_eq!(app.step_sum(5), t!("fat ones"));
+
+        let Ok(out) = std::env::var("CLIPFORGE_PAGE") else { return };
+        clipforge_core::i18n::set(clipforge_core::i18n::Lang::Ru);
+        drop(app.skins_step());
+        app.now += Duration::from_secs(1);
+        let mut ui = UserInterface::build(app.skins_step(), size, Cache::new(), &mut r);
+        ui.draw(&mut r, &iced::Theme::Dark, &Style { text_color: col(TEXT) }, mouse::Cursor::Unavailable);
+        let px = r.screenshot(iced::Size::new(w, h), 1.0, col(crate::BG));
+        ::image::RgbaImage::from_raw(w, h, px).unwrap().save(out).unwrap();
+    }
 }

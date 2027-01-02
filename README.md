@@ -101,6 +101,7 @@ Seven steps from moments to the finished video: **Moments → Video → Effects 
 - Victim POV replay after the clip, the next spawn with the team's reaction on voice
 - Several highlights back to back in one video, even from different demos, in one CS2 run
 - Any resolution, stretched 4:3, frame blending with a 180° shutter, GPU encoding on NVENC, AMF or Quick Sync
+- **Player models**: enemies, teammates or everyone in a wheelchair, on a kids' bike, mega fat, skinny or all mixed, with the heads where they were
 - Skins: weapons, knife, gloves. It writes a modified copy of the demo and records from that, your inventory and game files aren't touched
 
 <p align="center"><img src="docs/screenshots/native-effects-en.webp" alt="Effects step" width="100%"></p>

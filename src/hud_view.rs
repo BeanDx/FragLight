@@ -130,27 +130,33 @@ impl App {
         let cards: Vec<Element<Msg>> = MODES.iter().zip(SMALL.iter()).enumerate().map(|(i, ((id, name, short, _), pic))| {
             let on = self.clip.fx.hud == *id;
             let hid = H::St(HV_HUD + i as u32);
-            let h = self.hv(hid);
-            let sl = self.sel(hid, on);
             let g = if *id == "game" { self.hud_jump.glow(self.now) } else { 0.0 };
-            let pic = image(pic.clone()).content_fit(ContentFit::Cover).width(Length::Fill).height(Length::Fill).border_radius(crate::round_top(11.0)).opacity(0.8 + 0.2 * h.max(sl).max(g));
-            let words = column![
-                text(tr(name)).font(UI_M).size(14.5).color(mix(mix(col(TEXT), Color::WHITE, h), Color::WHITE, sl)),
-                text(tr(short)).size(12).color(col(DIM)),
-            ]
-            .spacing(3);
-            // the picture ends where the border starts
-            let b = container(column![crate::aspect::aspect(pic, 1.25), container(words).padding([10, 12])]).padding(1).width(Length::Fill).style(move |_| container::Style {
-                background: Some(Background::Color(mix(mix(white(0.02 + 0.03 * h), ca(ACC, 0.1), sl), ca(TEAL, 0.12), g))),
-                border: Border { color: mix(mix(mix(col(LINE_HI), col(0x55555f), h), ca(ACC, 0.8), sl), col(TEAL), g), width: 1.0 + g, radius: 12.0.into() },
-                shadow: crate::sh(Shadow { color: mix(mix(Color::TRANSPARENT, ca(0x7c6cff, 0.3), sl), ca(TEAL, 0.55), g), offset: Vector::ZERO, blur_radius: 16.0 + 10.0 * g }),
-                ..Default::default()
-            });
-            crate::bodycam_view::hoverable(b, hid, Msg::Clip(CMsg::Hud(id)))
+            self.pic_card(hid, pic.clone(), 1.25, tr(name), tr(short), on, g, Msg::Clip(CMsg::Hud(id)))
         })
         .collect();
         let names = MODES.iter().map(|m| (tr(m.1), tr(m.2))).collect();
         crate::style_peek::stills(crate::equal::equal(cards, 10.0), names, PICS.clone(), BIG)
+    }
+
+    /// A choice with a picture over its name. `g` 0..1: it glows to be noticed
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pic_card<'a>(&self, hid: H, pic: image::Handle, ratio: f32, name: &'a str, short: &'a str, on: bool, g: f32, msg: Msg) -> Element<'a, Msg> {
+        let h = self.hv(hid);
+        let sl = self.sel(hid, on);
+        let pic = image(pic).content_fit(ContentFit::Cover).width(Length::Fill).height(Length::Fill).border_radius(crate::round_top(11.0)).opacity(0.8 + 0.2 * h.max(sl).max(g));
+        let words = column![
+            text(name).font(UI_M).size(14.5).color(mix(mix(col(TEXT), Color::WHITE, h), Color::WHITE, sl)),
+            text(short).size(12).color(col(DIM)),
+        ]
+        .spacing(3);
+        // the picture ends where the border starts
+        let b = container(column![crate::aspect::aspect(pic, ratio), container(words).padding([10, 12])]).padding(1).width(Length::Fill).style(move |_| container::Style {
+            background: Some(Background::Color(mix(mix(white(0.02 + 0.03 * h), ca(ACC, 0.1), sl), ca(TEAL, 0.12), g))),
+            border: Border { color: mix(mix(mix(col(LINE_HI), col(0x55555f), h), ca(ACC, 0.8), sl), col(TEAL), g), width: 1.0 + g, radius: 12.0.into() },
+            shadow: crate::sh(Shadow { color: mix(mix(Color::TRANSPARENT, ca(0x7c6cff, 0.3), sl), ca(TEAL, 0.55), g), offset: Vector::ZERO, blur_radius: 16.0 + 10.0 * g }),
+            ..Default::default()
+        });
+        crate::bodycam_view::hoverable(b, hid, msg)
     }
 
     pub(crate) fn hud_help(&self) -> &'static str {

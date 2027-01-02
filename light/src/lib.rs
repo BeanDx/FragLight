@@ -186,6 +186,9 @@ fn dusty(events: &[Event], t: f64) -> bool {
     })
 }
 
+/// The game leaves out shadows of the sun for this long at most, seconds
+const GAP: f32 = 0.045;
+
 /// The camera didn't walk there, the recording goes on somewhere else
 fn jumped(a: &Cam, b: &Cam) -> bool {
     !(-1e-3..0.1).contains(&(b.time - a.time)) || a.pos.distance(b.pos) > 60.0
@@ -217,8 +220,8 @@ impl Light {
         Ok(Light { gpu, w, h, wet, bare, sun: sun.to().extend(point), sun_col: sun.light().extend(deep), sun_vp, rain_vp: scene::rain(map), floor: wet.then(|| Floor::new(map)), lamps })
     }
 
-    /// `n`: number of the frame. `old`: the frame before and how much the new one counts in the averages.
-    fn numbers(&self, c: &Cam, start: f64, n: usize, events: &[Event], eye: f32, old: Option<(Mat4, f32)>) -> (U, Vec<Lit>, Vec<Vec4>) {
+    /// `n`: number of the frame. `dt`: seconds since the one before, `old`: the camera of that one.
+    fn numbers(&self, c: &Cam, start: f64, n: usize, events: &[Event], eye: f32, (dt, old): (f32, Option<Mat4>)) -> (U, Vec<Lit>, Vec<Vec4>) {
         let (w, h) = (self.w as f32, self.h as f32);
         let (l, puffs) = around(events, &self.lamps, c);
         let high = c.wide * h / w;
@@ -227,7 +230,7 @@ impl Light {
         // the mirrored camera sees more: a puddle shows what is beside the screen too
         let mir_vp = Mat4::from_scale(Vec3::new(1.0 / 1.5, 1.0 / 1.5, 1.0)) * vp * Mat4::from_cols(Vec4::X, Vec4::Y, -Vec4::Z, Vec4::new(0.0, 0.0, 2.0 * floor, 1.0));
         let yes = |b: bool| b as u32 as f32;
-        let (prev_vp, fresh) = old.unwrap_or((vp, 0.0));
+        let (prev_vp, fresh) = (old.unwrap_or(vp), old.map_or(0.0, |_| 1.0 - (-dt / 0.25).exp()));
         let u = U {
             vp,
             sun_vp: self.sun_vp,
@@ -246,7 +249,7 @@ impl Light {
             mir_vp,
             rain_vp: self.rain_vp,
             prev_vp,
-            f: Vec4::new(yes(dusty(events, c.time)), 0.0, 0.0, 0.0),
+            f: Vec4::new(yes(dusty(events, c.time)), dt, GAP.max(11.5 * dt), 0.0),
         };
         (u, l, puffs)
     }

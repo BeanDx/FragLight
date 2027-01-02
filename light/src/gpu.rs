@@ -22,6 +22,8 @@ pub const PUFFS: usize = 32;
 const HF: TextureFormat = TextureFormat::Rgba16Float;
 /// Planes of the recording without the interface and with it
 const PLANES: [[&str; 3]; 2] = [["py", "pu", "pv"], ["qy", "qu", "qv"]];
+/// What a frame leaves behind for the next one
+const KEPT: [[&str; 2]; 3] = [["off1", "off0"], ["mem1", "mem0"], ["was1", "was0"]];
 /// Frames that are on the card at the same time
 const FLYING: usize = 3;
 
@@ -113,6 +115,7 @@ impl Gpu {
         let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
         add("pic", w, h, TextureFormat::Rgba8Unorm, st);
         add("scr", w, h, TextureFormat::Rgba8Unorm, st);
+        add("raw", w, h, TextureFormat::Rgba8Unorm, st);
         add("fin", w, h, TextureFormat::Rgba8Unorm, st);
         for [y, u, v] in PLANES {
             add(y, w, h, TextureFormat::R8Unorm, cp);
@@ -123,7 +126,7 @@ impl Gpu {
         add("map", w, h, TextureFormat::Rgba32Float, rt);
         add("zb", w, h, TextureFormat::Depth32Float, rt);
         add("shadow", SUN, SUN, TextureFormat::Depth32Float, rt);
-        for n in ["nrm", "sunv", "hdr", "mix"] {
+        for n in ["nrm", "sunv", "hdr", "mix", "gain"] {
             add(n, w, h, HF, st);
         }
         add("z", w, h, TextureFormat::R32Float, st);
@@ -142,6 +145,10 @@ impl Gpu {
         }
         add("off0", w, h, HF, cp);
         add("off1", w, h, HF, st | TextureUsages::COPY_SRC);
+        for [now, before] in KEPT.into_iter().skip(1) {
+            add(before, w, h, HF, cp);
+            add(now, w, h, HF, st | TextureUsages::COPY_SRC);
+        }
         add("dome", 384, 384, HF, st);
         add("mir", hw, hh, HF, rt);
         add("mirz", hw, hh, TextureFormat::Depth32Float, rt);
@@ -299,6 +306,9 @@ impl Gpu {
             &["u", "map", "rec", "shadow", "~cmp", "nrm", "z", "sunv", "off0", "off1"],
             full,
         );
+        let st = module(sh(include_str!("steady.wgsl")));
+        go(&st, "main", &[], &["u", "raw", "map", "rec", "", "off0", "mem0", "mem1", "was0", "was1", "~", "gain", "L"], full);
+        go(&st, "fill", &[], &["u", "raw", "", "rec", "", "", "", "", "", "", "", "", "gain", "pic"], full);
         let sm = module(sh(include_str!("smoke.wgsl")));
         for (w, r, by) in [
             (1.0, 20.0, 2.0),
@@ -475,13 +485,13 @@ impl Gpu {
             ],
         });
         let ym = module(include_str!("yuv_in.wgsl").into());
-        let yin = [(PLANES[0], "pic"), (PLANES[1], "scr")].map(|([y, u, v], to)| {
+        let yin = [(PLANES[0], "raw"), (PLANES[1], "scr")].map(|([y, u, v], to)| {
             let p = pipe(&ym, "main", &[]);
             let b = bind(&p, &[y, u, v, "~", to]);
             (p, b)
         });
         let tp = pipe(&module(include_str!("top.wgsl").into()), "main", &[]);
-        let tb = bind(&tp, &["pic", "scr", "out", "fin"]);
+        let tb = bind(&tp, &["raw", "scr", "out", "fin"]);
         let size = (w * h * 3 / 2) as u64;
         let om = module(include_str!("yuv_out.wgsl").into());
         let bufs: Vec<(&str, Buffer)> = ["fin", "out"][..1 + bare as usize]
@@ -735,7 +745,9 @@ impl Gpu {
         for (p, b, s) in &self.passes {
             run(&mut e, p, b, *s);
         }
-        e.copy_texture_to_texture(self.tex["off1"].as_image_copy(), self.tex["off0"].as_image_copy(), ext);
+        for [now, before] in KEPT {
+            e.copy_texture_to_texture(self.tex[now].as_image_copy(), self.tex[before].as_image_copy(), ext);
+        }
         run(&mut e, &self.top.0, &self.top.1, [w.div_ceil(8), h.div_ceil(8)]);
         for (k, (p, b, _)) in self.yout.iter().enumerate() {
             run(&mut e, p, b, [(w / (4 << (k % 2))).div_ceil(16), (h >> (k % 2)).div_ceil(8)]);

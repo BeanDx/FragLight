@@ -11,6 +11,9 @@ If the player has Terraria on the PC, the app reads its sounds and two tracks fr
 - `models/`: weapons. The pixel mesh is our own; the skeleton, attachments and animation links are the ones
   the game's own weapon models have, otherwise the hands couldn't hold them.
   That part is based on Valve's data and belongs to Valve
+- `actors/`: other models for the players ("Skins" step, core/src/rec/actors.rs), not a part of the mode but swapped the same way.
+  The wheelchair and the bike, their textures, bones and physics are our own. The person on them, the fat and the thin one (the same mesh, reshaped), the skeleton and the animation links are
+  those of the game's plain T and CT agents, based on Valve's data and belong to Valve
 - `materials/`: textures of the models, copied to `game/csgo/materials/clipforge`
 - `hud/`: pictures and the script of the HUD
 - `sounds/`: the sounds and two music tracks as wav. Synthesized, no samples

@@ -5,6 +5,7 @@
 // have a skin get those values replaced. Default finishes (stock knife, stock guns) have no
 // attributes at all: for them the attributes are appended to the item's attribute vector when the
 // entity is created (source2-demo's writer re-encodes that entity's field list, see add_entity_fields).
+use crate::rec::actors::Dress;
 use serde::{Deserialize, Serialize};
 use source2_demo::prelude::*;
 use source2_demo::proto::{c_demo_string_tables::ItemsT, CDemoStringTables};
@@ -54,6 +55,19 @@ fn glove_bodygroup(mask: u64) -> (&'static str, u64) {
     } else {
         (BODYGROUP_0, 1 << 0)
     }
+}
+
+// The mask and the choices of a pawn for the agents our models are made of. An agent has the bodygroup "body with
+// gloves, without them, first person" (4 bits) and on the CT side also "defuse kit: no, yes" (2 bits). The plain CT
+// agent has the kit first, the bought ones second. None: nothing to go by yet
+fn mask_for(side: usize, mask: u64) -> Option<(u64, Vec<u32>)> {
+    let (body, kit) = match mask {
+        m if m & 0b110000 != 0 => (m & 0b1111, m >> 4 & 0b11),
+        m if m & 0b1100 != 0 => (m >> 2, m & 0b11),
+        m => (m, 1),
+    };
+    if body == 0 || kit == 0 { return None; }
+    Some(if side == 0 { (body, vec![body.trailing_zeros()]) } else { (kit | body << 2, vec![kit.trailing_zeros(), body.trailing_zeros()]) })
 }
 const ATTR_PAINT: u16 = 6;
 const ATTR_SEED: u16 = 7;
@@ -159,7 +173,12 @@ fn murmur2(data: &[u8], seed: u32) -> u32 {
 
 fn knife_model_hash(def: u16) -> Option<u64> {
     let dir = KNIFE_MODELS.iter().find(|k| k.0 == def)?.1;
-    Some(murmur64b(format!("weapons/models/knife/{dir}/weapon_{dir}.vmdl").as_bytes(), 0xEDABCDEF))
+    Some(model_hash(&format!("weapons/models/knife/{dir}/weapon_{dir}.vmdl")))
+}
+
+/// What m_hModel holds for a model
+pub(crate) fn model_hash(path: &str) -> u64 {
+    murmur64b(path.as_bytes(), 0xEDABCDEF)
 }
 
 // 64-bit MurmurHash2, the 32-bit platform variant (MurmurHash64B); Source 2 hashes resource paths with it
@@ -253,6 +272,13 @@ fn prop_u32(e: &Entity, name: &str) -> Option<u32> {
     e.get_property(name).ok().and_then(as_u32)
 }
 
+fn as_u64(v: &FieldValue) -> Option<u64> {
+    if let FieldValue::Unsigned64(x) = v { Some(*x) } else { None }
+}
+fn pawn_steamid(ctx: &Context, pawn: &Entity) -> Option<u64> {
+    let c = ctx.entities().get_by_index((prop_u32(pawn, "m_hController")? & HANDLE_INDEX) as usize).ok()?;
+    c.get_property("m_steamID").ok().and_then(as_u64)
+}
 fn pawn_index(ctx: &Context, steamid: u64) -> Option<u32> {
     ctx.entities().iter()
         .filter(|e| e.class().name() == "CCSPlayerController")
@@ -431,6 +457,11 @@ struct Painter {
     // ticks the recording seeks back to from the end of their round (see drops_full_packet)
     seeks: Vec<u32>,
     right_hand: bool,
+    dress: Option<Dress>,
+    // whose body a pawn is, by its handle: a dead one soon has no controller any more
+    bodies: HashMap<u32, u64>,
+    // bots have no steamid, so they look like somebody of their team: by handle and side
+    bots: HashMap<(u32, usize), Option<usize>>,
 }
 
 /// What a copy of a demo is made with
@@ -451,6 +482,8 @@ pub struct Rewrite {
     pub original: Option<String>,
     /// the match's last kill, when the end of match screen is already cut out of the input
     pub over: Option<u32>,
+    /// other models for some of the players
+    pub dress: Option<Dress>,
 }
 
 #[derive(Debug, Default)]
@@ -491,9 +524,63 @@ fn knife_skeleton_key(def: u16) -> Option<String> {
 impl Painter {
     // The pawn belongs to the player if its controller has the right steamid
     fn is_player_pawn(&self, ctx: &Context, pawn: &Entity) -> bool {
-        prop_u32(pawn, "m_hController")
-            .and_then(|h| ctx.entities().get_by_index((h & HANDLE_INDEX) as usize).ok())
-            .is_some_and(|c| matches!(c.get_property("m_steamID"), Ok(FieldValue::Unsigned64(id)) if *id == self.steamid))
+        pawn_steamid(ctx, pawn) == Some(self.steamid)
+    }
+
+    // The sides change and the model of the class baseline isn't sent, so the model is checked on every update.
+    // Which parts of it are seen goes by the order of the parts, and that one isn't the same in all agents
+    fn dress_fields(&mut self, ctx: &Context, e: &Entity, out: &mut Vec<(String, FieldValue)>) {
+        let Some(now) = e.get_property(MODEL_FIELD).ok().and_then(as_u64) else { return };
+        let new = self.pawn_model(ctx, e, now);
+        out.extend(new.map(|m| (MODEL_FIELD.to_string(), FieldValue::Unsigned64(m))));
+        let (Some(d), model) = (&self.dress, new.unwrap_or(now)) else { return };
+        let Some(side) = d.side(model) else { return };
+        // the gloves of the picked player may have changed it just now
+        let sent = out.iter().rev().find(|(n, _)| n == MESH_MASK).and_then(|(_, v)| as_u64(v));
+        let Some(mask) = sent.or_else(|| e.get_property(MESH_MASK).ok().and_then(as_u64)) else { return };
+        let Some((mask, groups)) = mask_for(side, mask) else { return };
+        out.retain(|(n, _)| ![MESH_MASK, BODYGROUP_0, BODYGROUP_1].contains(&n.as_str()));
+        if e.get_property(MESH_MASK).ok().and_then(as_u64) != Some(mask) {
+            out.push((MESH_MASK.to_string(), FieldValue::Unsigned64(mask)));
+        }
+        for (name, n) in [BODYGROUP_0, BODYGROUP_1].into_iter().zip(groups) {
+            if prop_u32(e, name).is_some_and(|have| have != n) {
+                out.push((name.to_string(), FieldValue::Signed32(n as i32)));
+            }
+        }
+    }
+
+    // Another model for this pawn, None: it stays as it is
+    fn pawn_model(&mut self, ctx: &Context, pawn: &Entity, now: u64) -> Option<u64> {
+        let d = self.dress.as_ref()?;
+        let side = (prop_u32(pawn, "m_iTeamNum")? as usize).checked_sub(2).filter(|s| *s < 2 && now != 0)?;
+        let id = match pawn_steamid(ctx, pawn) {
+            Some(id) => {
+                self.bodies.insert(pawn.handle(), id);
+                id
+            }
+            None => *self.bodies.get(&pawn.handle())?,
+        };
+        let look = if id != 0 {
+            d.who.get(&id).copied()
+        } else if let Some(known) = self.bots.get(&(pawn.handle(), side)) {
+            *known
+        } else {
+            let mut team = ctx.entities().iter()
+                .filter(|e| e.class().name() == "CCSPlayerController" && prop_u32(e, "m_iTeamNum") == Some(side as u32 + 2))
+                .filter_map(|e| e.get_property("m_steamID").ok().and_then(as_u64)).filter(|id| *id != 0).peekable();
+            // nobody of the team is here yet: decided later
+            team.peek()?;
+            let with = team.find_map(|id| d.who.get(&id).copied());
+            self.bots.insert((pawn.handle(), side), with);
+            with
+        };
+        let want = match look {
+            Some(l) => d.models[l][side],
+            None if d.ours(now) => d.plain[side],
+            None => now,
+        };
+        (want != now).then_some(want)
     }
 
     // What to do with a gun or knife: (original index, new model index, finish), None if nothing
@@ -634,6 +721,11 @@ impl DemoRewriter for Painter {
             self.changed += turned as u32;
             return turned.then_some(FieldValue::Boolean(false));
         }
+        if class == "CCSPlayerPawn" && name == MODEL_FIELD {
+            let model = self.pawn_model(ctx, e, as_u64(v)?)?;
+            self.changed += 1;
+            return Some(FieldValue::Unsigned64(model));
+        }
         let out = if class == "CCSPlayerPawn" {
             let g = self.plan.gloves?;
             let rest = name.strip_prefix(GLOVE_ATTRS)?;
@@ -668,7 +760,9 @@ impl DemoRewriter for Painter {
         let out = if baseline {
             Vec::new()
         } else if class == "CCSPlayerPawn" {
-            self.glove_fields(ctx, e)
+            let mut out = self.glove_fields(ctx, e);
+            self.dress_fields(ctx, e, &mut out);
+            out
         } else if is_weapon(class) {
             self.weapon_fields(e)
         } else {
@@ -763,7 +857,7 @@ impl Painter {
 
 // Writes a copy of the demo with swapped skins and what the recording needs (see Rewrite)
 pub fn rewrite_demo(input: String, output: String, r: Rewrite) -> Result<Rewritten, String> {
-    let Rewrite { steamid, ranges, plan, no_end, seeks, right_hand, original, over } = r;
+    let Rewrite { steamid, ranges, plan, no_end, seeks, right_hand, original, over, dress } = r;
     let steamid: u64 = steamid.parse().map_err(|_| t!("invalid steamid"))?;
     big_stack(move || {
     // pass 1: which weapon instances the player actually held in the clips
@@ -784,6 +878,7 @@ pub fn rewrite_demo(input: String, output: String, r: Rewrite) -> Result<Rewritt
             p.seeks = seeks;
             p.right_hand = right_hand;
             p.over = over;
+            p.dress = dress;
             p.weapon_ids = scan.weapon_ids;
         }
         writer.run().map_err(|e| e.to_string())?;
@@ -1082,6 +1177,69 @@ mod tests {
         println!("{alone:?}");
         assert!(a.over.is_some());
         assert_eq!((b.over, b.left), (alone.over, alone.left));
+    }
+
+    #[test]
+    fn parts_of_an_agent_in_another_order() {
+        // CT: plain and bought agents with the same things on, a T agent on the CT side, and nothing twice
+        for (from, to) in [(0b0101, 0b0101), (0b01_0001, 0b0101), (0b10_0001, 0b0110), (0b01_0010, 0b1001), (0b0001, 0b0101), (0b1010, 0b1010)] {
+            assert_eq!(mask_for(1, from).unwrap().0, to, "{from:b}");
+        }
+        assert_eq!(mask_for(1, 0b10_0010).unwrap(), (0b1010, vec![1, 1]));
+        assert_eq!(mask_for(0, 0b10_0010).unwrap(), (0b10, vec![1]));
+        assert_eq!(mask_for(0, 0b0101).unwrap(), (0b01, vec![0]));
+        assert_eq!(mask_for(0, 0), None);
+    }
+
+    // Who wears what: everything that goes against the order, and how many pawns were looked at
+    #[derive(Default)]
+    struct Worn { dress: Dress, owner: HashMap<u32, u64>, wrong: std::collections::BTreeMap<String, u32>, seen: HashMap<u64, u32> }
+    impl Observer for Worn {
+        fn interests(&self) -> Interests {
+            Interests::TICK_END | Interests::ENTITY_STATE
+        }
+        fn on_tick_end(&mut self, ctx: &Context) -> ObserverResult {
+            for p in ctx.entities().iter().filter(|e| e.class().name() == "CCSPlayerPawn") {
+                if let Some(id) = pawn_steamid(ctx, p) { self.owner.insert(p.handle(), id); }
+                let (Some(&id), Some(team @ 2..=3)) = (self.owner.get(&p.handle()), prop_u32(p, "m_iTeamNum")) else { continue };
+                let (Some(model @ 1..), Some(mask @ 1..)) = (p.get_property(MODEL_FIELD).ok().and_then(as_u64), p.get_property(MESH_MASK).ok().and_then(as_u64)) else { continue };
+                let side = team as usize - 2;
+                let want = self.dress.who.get(&id).map(|&l| self.dress.models[l]);
+                *self.seen.entry(model).or_default() += 1;
+                let bad = if want.map_or(id != 0 && self.dress.ours(model), |w| model != w[side]) { "model" }
+                    else if let Some(s) = self.dress.side(model) {
+                        if mask_for(s, mask).map(|m| m.0) != Some(mask) { "mask" } else { continue }
+                    } else { continue };
+                *self.wrong.entry(format!("{bad} {id} {team} {mask:b}")).or_default() += 1;
+            }
+            Ok(())
+        }
+    }
+
+    // CLIPFORGE_TEST_DEMO=<dem>, CLIPFORGE_TEST_WHO=<steamid>,..., CLIPFORGE_TEST_LOOK=<one for all>: these wear our models all the match, dead or alive.
+    // CLIPFORGE_TEST_OUT=<copy to keep>
+    #[test]
+    #[ignore]
+    fn other_models_stay_on() {
+        let demo = std::env::var("CLIPFORGE_TEST_DEMO").unwrap();
+        let who: Vec<u64> = std::env::var("CLIPFORGE_TEST_WHO").unwrap().split(',').map(|i| i.parse().unwrap()).collect();
+        let dress = crate::rec::actors::dress(&crate::settings::load().paths.cs2, &who, std::env::var("CLIPFORGE_TEST_LOOK").as_deref().unwrap_or(crate::rec::actors::MIX)).unwrap();
+        let keep = std::env::var("CLIPFORGE_TEST_OUT").ok();
+        let out = keep.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("fraglight_models_{}.dem", who.len())).to_string_lossy().to_string());
+        rewrite_demo(demo, out.clone(), Rewrite { steamid: who[0].to_string(), dress: Some(dress.clone()), ..Default::default() }).unwrap();
+        let (path, d) = (out.clone(), dress.clone());
+        let (wrong, seen) = big_stack(move || {
+            let mut parser = Parser::from_reader(BufReader::new(File::open(&path).unwrap())).map_err(|e| e.to_string())?;
+            let o = parser.register_observer::<Worn>();
+            o.borrow_mut().dress = d;
+            parser.run_to_end().map_err(|e| e.to_string())?;
+            let mut o = o.borrow_mut();
+            Ok((std::mem::take(&mut o.wrong), std::mem::take(&mut o.seen)))
+        }).unwrap();
+        if keep.is_none() { let _ = std::fs::remove_file(&out); }
+        println!("{} models, ours {:?}", seen.len(), dress.models.iter().map(|m| m.map(|m| seen.get(&m))).collect::<Vec<_>>());
+        assert!(dress.who.values().flat_map(|&l| &dress.models[l]).all(|m| seen.contains_key(m)));
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     // The phases of a match in a demo

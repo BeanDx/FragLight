@@ -30,11 +30,13 @@ pub struct Parts {
     pub weapons: bool,
     pub hud: bool,
     pub sounds: bool,
+    /// other models for the players (actors.rs). Not a part of the mode, but they get into the game the same way
+    pub actors: bool,
 }
 
 impl Parts {
     pub fn any(self) -> bool {
-        self.weapons || self.hud || self.sounds
+        self.weapons || self.hud || self.sounds || self.actors
     }
 }
 
@@ -57,7 +59,7 @@ cl_hud_telemetry_frametime_show 0\ncl_hud_telemetry_ping_show 0\ncl_hud_telemetr
 // ---- the game's pak index ----
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Entry {
+pub(super) struct Entry {
     crc: u32,
     arch: u16,
     off: u32,
@@ -110,16 +112,20 @@ fn read_index(d: &[u8]) -> Option<HashMap<String, Entry>> {
     }
 }
 
-struct Pak {
+pub(super) struct Pak {
     csgo: PathBuf,
     index: HashMap<String, Entry>,
 }
 
 impl Pak {
-    fn open(csgo: &Path) -> Result<Pak, String> {
+    pub(super) fn open(csgo: &Path) -> Result<Pak, String> {
         let dir = fs::read(csgo.join("pak01_dir.vpk")).map_err(|_| t!("pak01_dir.vpk not found in the CS2 folder").to_string())?;
         let index = read_index(&dir).ok_or(t!("couldn't read the CS2 file list"))?;
         Ok(Pak { csgo: csgo.to_path_buf(), index })
+    }
+
+    pub(super) fn entry(&self, path: &str) -> Option<&Entry> {
+        self.index.get(path)
     }
 
     fn read(&self, path: &str) -> Option<(Entry, Vec<u8>)> {
@@ -295,14 +301,22 @@ const ART: [(&str, &str, &str); 8] = [
 const SCRIPT: &str = "panorama/scripts/particle_controls.vts_c";
 const FONT: &str = "font-family:'Comic Sans MS','Arial Unicode MS';";
 
-struct Out<'a> {
-    pak: &'a Pak,
+pub(super) struct Out<'a> {
+    pub(super) pak: &'a Pak,
     dir: PathBuf,
     cfg: String,
     skipped: Vec<String>,
 }
 
 impl Out<'_> {
+    /// The whole entry becomes this file, if there's room for it
+    pub(super) fn swap(&mut self, path: &str, file: &Path) {
+        match self.pak.index.get(path) {
+            Some(e) if fits(e, file) => self.cfg += &cfg_line(e, e.crc, file),
+            _ => self.skipped.push(path.to_string()),
+        }
+    }
+
     fn put(&mut self, path: &str, text: impl Fn(&str) -> Option<(String, String)>, open: &str, close: &str) -> Result<bool, String> {
         let packed = self.pak.read(path).and_then(|(e, orig)| pack(path, &orig, text, open, close).map(|b| (e, b)));
         let Some((e, b)) = packed else {
@@ -391,7 +405,7 @@ struct Event {
 }
 
 /// The hook needs 4 spare bytes at the end of an entry for the checksum
-fn fits(e: &Entry, file: &Path) -> bool {
+pub(super) fn fits(e: &Entry, file: &Path) -> bool {
     fs::metadata(file).is_ok_and(|m| m.len() + 4 <= e.len as u64)
 }
 
@@ -400,11 +414,7 @@ fn models_and_sounds(out: &mut Out, res: &Path, parts: Parts, real: Option<&Path
     let set: Set = fs::read(res.join("set.json")).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())).map_err(|e| format!("set.json: {e}"))?;
     if parts.weapons {
         for (path, file) in &set.models {
-            let f = res.join("models").join(file);
-            match out.pak.index.get(path) {
-                Some(e) if fits(e, &f) => out.cfg += &cfg_line(e, e.crc, &f),
-                _ => out.skipped.push(path.clone()),
-            }
+            out.swap(path, &res.join("models").join(file));
         }
     }
     if parts.sounds {
@@ -452,9 +462,23 @@ pub(super) fn own_dir() -> PathBuf {
     crate::util::data_dir().join("pixel-world")
 }
 
+pub(super) fn csgo_dir(cs2: &str) -> Result<PathBuf, String> {
+    Ok(Path::new(cs2).ancestors().nth(3).ok_or(t!("invalid cs2.exe path"))?.join("csgo"))
+}
+
+/// Textures of our models: they aren't in the game's paks, so they lie next to them as files
+pub(super) fn copy_materials(from: &Path, csgo: &Path) -> Result<(), String> {
+    let mats = csgo.join("materials").join("clipforge");
+    fs::create_dir_all(&mats).map_err(|e| e.to_string())?;
+    for e in fs::read_dir(from).map_err(|e| e.to_string())?.flatten() {
+        fs::copy(e.path(), mats.join(e.file_name())).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Gets everything ready for a launch and returns the hook's path (for -hookDllPath)
 pub fn prepare(cs2: &str, parts: Parts) -> Result<PathBuf, String> {
-    let csgo = Path::new(cs2).ancestors().nth(3).ok_or(t!("invalid cs2.exe path"))?.join("csgo");
+    let csgo = csgo_dir(cs2)?;
     let res = fs::canonicalize(res_dir()).map_err(|_| t!("the app is missing the Pixel world files (pixel folder)").to_string())?;
     // canonicalize gives \\?\C:\…, the game side wants a plain path
     let res = PathBuf::from(res.to_string_lossy().trim_start_matches(r"\\?\"));
@@ -469,11 +493,10 @@ pub fn prepare(cs2: &str, parts: Parts) -> Result<PathBuf, String> {
     log::info!("pixel world: sounds from {}", real.as_deref().unwrap_or(&res).display());
     models_and_sounds(&mut out, &res, parts, real.as_deref())?;
     if parts.weapons {
-        let mats = csgo.join("materials").join("clipforge");
-        fs::create_dir_all(&mats).map_err(|e| e.to_string())?;
-        for e in fs::read_dir(res.join("materials")).map_err(|e| e.to_string())?.flatten() {
-            fs::copy(e.path(), mats.join(e.file_name())).map_err(|e| e.to_string())?;
-        }
+        copy_materials(&res.join("materials"), &csgo)?;
+    }
+    if parts.actors {
+        super::actors::put(&mut out, &res, &csgo)?;
     }
     let _ = fs::remove_file(dir.join("fonts.conf"));
     if parts.hud || parts.sounds {
@@ -644,7 +667,7 @@ mod tests {
         set_pixel_dir(data.join("pixel"));
         let before = list(&data.join("pixel"));
         for _ in 0..2 {
-            let hook = prepare(&std::env::var("CS2_EXE").unwrap(), Parts { weapons: true, hud: true, sounds: true });
+            let hook = prepare(&std::env::var("CS2_EXE").unwrap(), Parts { weapons: true, hud: true, sounds: true, actors: true });
             restore_convars();
             let hook = hook.unwrap();
             assert!(hook.exists());
@@ -665,7 +688,7 @@ mod tests {
         let dir = std::env::temp_dir().join("fraglight_pixel_game");
         fs::create_dir_all(&dir).unwrap();
         let pak = Pak::open(&csgo).unwrap();
-        let parts = Parts { weapons: true, hud: true, sounds: true };
+        let parts = Parts { weapons: true, hud: true, sounds: true, actors: false };
         let mut out = Out { pak: &pak, dir: dir.clone(), cfg: String::new(), skipped: Vec::new() };
         let real = crate::rec::terraria::unpack();
         models_and_sounds(&mut out, &res, parts, real.as_deref()).unwrap();

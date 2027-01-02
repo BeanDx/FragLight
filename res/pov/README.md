@@ -14,6 +14,9 @@ clipforge-parts.patch:
   visibility flag five times, and forcing the 5th one false sends it down the "does the local player
   see this one" path, which in a demo crashes the game with "OnPreDataUpdate: missing ent 1". Only the
   first four are forced now; they alone hide enemy health, money and equipment.
+- every patch of the radar stands on its own. The bomb icon's pattern is gone on CS2 1.42, and with it
+  the whole radar part used to stay off: no teammates, enemies in the color of their side. Now only the
+  color of the bomb icon is missing, the console still says `radar bomb-package update pattern not found`;
 - the voice HUD (bit 16) is written anew for CS2 1.42, the game draws the plates (speaker icon, avatar,
   name) of whoever is talking. client.dll passes the engine no place for the voice level when a demo is
   played, so nobody counts as talking; the hook passes one and hands the level to the HUD. It sits behind
@@ -25,8 +28,8 @@ clipforge-parts.patch:
   The bit is asked all the time, not only when `mirv_pov true` sets the hooks: the switch "Show who is
   talking" in the app sends the mask without it.
 
-Sound circles, flash HUD, radar bomb icon and scoreboard sync find no patterns on CS2 1.42 and stay
-inactive. Player HUD, radar, team bar, TeamID and hit sounds work, including demo_gototick
+Sound circles, flash HUD, the color of the radar's bomb icon and scoreboard sync find no patterns on
+CS2 1.42 and stay inactive. Player HUD, radar, team bar, TeamID and hit sounds work, including demo_gototick
 back and forth and demo_timescale 4.
 
 Rebuild:

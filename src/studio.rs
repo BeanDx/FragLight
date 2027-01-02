@@ -157,6 +157,9 @@ pub enum CMsg {
     Fx(FxFlag, bool),
     Gfx(&'static str),
     Hud(&'static str),
+    /// who gets another model, and which one
+    Actors(&'static str),
+    ActorsLook(&'static str),
     Flash(&'static str),
     Voice(&'static str),
     Tail(u32),
@@ -281,6 +284,14 @@ impl App {
                 return self.ultra_ask();
             }
             CMsg::Hud(id) => c.fx.hud = id.into(),
+            CMsg::Actors(id) => c.fx.actors_who = id.into(),
+            CMsg::ActorsLook(id) => {
+                c.fx.actors_look = id.into();
+                // a click on a model alone has to do something
+                if !c.fx.dressed() {
+                    c.fx.actors_who = "enemies".into();
+                }
+            }
             CMsg::Flash(id) => c.fx.flash_color = id.into(),
             CMsg::Voice(id) => c.voice = id.into(),
             CMsg::Tail(t) => c.tail_secs = t,
@@ -305,7 +316,7 @@ impl App {
 
     // ---------- step summaries ----------
 
-    fn step_sum(&self, i: usize) -> String {
+    pub(crate) fn step_sum(&self, i: usize) -> String {
         let c = &self.clip;
         let fx = &c.fx;
         match i {
@@ -348,10 +359,10 @@ impl App {
                 let v = voice_sum(&c.voice);
                 c.music.as_ref().map_or(v.to_string(), |m| format!("♪ {} · {v}", m.title))
             }
-            5 => match self.sk.total {
-                0 => t!("as in demo").into(),
-                n => t!("replaced: {n}", n),
-            },
+            5 => {
+                let skins = t!("replaced: {n}", n = self.sk.total);
+                on_list(&[(self.sk.total > 0, &skins), (fx.dressed(), crate::skins_view::look_sum(&fx.actors_look))], t!("as in demo"))
+            }
             _ => format!("≈ {}", self.est_size()),
         }
     }

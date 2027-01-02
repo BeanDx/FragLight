@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "clipforge-core"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "base64 0.22.1",
  "bzip2",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "clipforge-light"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "clipforge-native"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "arboard",
  "bytemuck",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "clipforge-transition"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "bytemuck",
  "glam",

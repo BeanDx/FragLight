@@ -434,7 +434,7 @@ impl Input {
             "gpuEncoder": if cs.use_gpu { self.gpu.clone() } else { None },
             "slowmo": fx.slowmo, "damage": fx.damage, "xray": fx.xray, "hideDemoUi": fx.hide_demo_ui, "potato": fx.potato,
             "hud": fx.hud_mode(), "voiceHud": fx.voice_hud, "keys": fx.keys, "nick": self.nicks().is_some(),
-            "pixel": { "weapons": px.weapons, "hud": px.hud, "sounds": px.sounds },
+            "pixel": { "weapons": px.weapons, "hud": px.hud, "sounds": px.sounds, "actors": px.actors },
             "stamp": stamp, "music": music, "reuseLast": cfg!(test) && std::env::var("CLIPFORGE_TEST_REUSE").is_ok(),
             "killFlash": fx.kill_flash, "flashColor": fx.flash_color, "hsZoom": fx.hs_zoom,
             "editFx": fx.edit_fx,
@@ -509,7 +509,7 @@ pub fn check(inp: &Input) -> Result<Vec<Issue>, String> {
         "out": inp.out, "cs2": inp.cs2, "hlae": inp.hlae, "demo": inp.sources.first().map(|s| s.demo.clone()).unwrap_or_default(),
         "width": if ultra { r.3 * 2 } else { r.3 }, "height": if ultra { r.4 * 2 } else { r.4 },
         "ultra": ultra, "recFps": rec_fps, "seconds": secs, "maxClipSeconds": max_clip,
-        "gpu": cs.use_gpu && inp.gpu.is_some(), "skins": inp.sources.iter().any(|s| !s.skins.is_empty()),
+        "gpu": cs.use_gpu && inp.gpu.is_some(), "skins": cs.fx.dressed() || inp.sources.iter().any(|s| !s.skins.is_empty()),
     });
     let plan = serde_json::from_value(plan).map_err(|e| e.to_string())?;
     let issues = crate::rec::preflight::preflight(plan);
@@ -709,7 +709,11 @@ pub fn start(inp: Input, sink: Sink, stage: &dyn Fn(String), stop: &AtomicBool) 
     // clips of the match's last round: the copy of the demo comes without the end of match screen (skins.rs)
     let last_round = |si: usize| inp.sources[si].clips.iter().any(|c| c.steamid == inp.sources[si].player && c.next_start.is_none());
     let mut copies: Vec<Vec<usize>> = Vec::new();
-    for si in (0..inp.sources.len()).filter(|&si| !inp.sources[si].skins.is_empty() || last_round(si)) {
+    // other models: one pass over the demo dresses everybody, so the first player of a demo is enough
+    let mode = inp.clip.fx.actors_who.as_str();
+    let first = |si: usize| src.contains(&si) && !(0..si).any(|k| src.contains(&k) && inp.sources[k].demo == inp.sources[si].demo);
+    let dresses = |si: usize| inp.clip.fx.dressed() && first(si);
+    for si in (0..inp.sources.len()).filter(|&si| !inp.sources[si].skins.is_empty() || last_round(si) || dresses(si)) {
         match copies.iter_mut().find(|c| inp.sources[c[0]].demo == inp.sources[si].demo) {
             Some(c) => c.push(si),
             None => copies.push(vec![si]),
@@ -734,8 +738,15 @@ pub fn start(inp: Input, sink: Sink, stage: &dyn Fn(String), stop: &AtomicBool) 
             let to = if n + 1 == players.len() { dst.clone() } else { format!("{dst}.{n}") };
             let ranges = mine(si).map(|i| range(&clips[i])).map(|r| (r[0].max(0) as u32, r[1].max(0) as u32)).collect();
             let plan = (!so.skins.is_empty()).then(|| so.skins.plan());
+            let dress = if dresses(si) {
+                let here = inp.sources.iter().enumerate().filter(|(k, s)| src.contains(k) && &s.demo == original);
+                let who = crate::rec::actors::pick(mode, here.map(|(_, s)| (s.player.as_str(), s.roster.as_slice())));
+                Some(crate::rec::actors::dress(&inp.cs2, &who, &inp.clip.fx.actors_look)?)
+            } else {
+                None
+            };
             let r = crate::skins::rewrite_demo(from.clone(), to.clone(), crate::skins::Rewrite {
-                steamid: so.player.clone(), ranges, plan, no_end, seeks: seeks.clone(), original: Some(original.clone()), over, ..Default::default()
+                steamid: so.player.clone(), ranges, plan, no_end, seeks: seeks.clone(), original: Some(original.clone()), over, dress, ..Default::default()
             });
             if n > 0 {
                 let _ = std::fs::remove_file(&from);
@@ -825,7 +836,7 @@ mod tests {
     /// Records in CS2: CLIPFORGE_TEST_DEMO=<.dem> CLIPFORGE_TEST_OUT=<folder> CLIPFORGE_TEST_HUD=game,match,...
     /// CLIPFORGE_TEST_PICK=<steamid>:<round>,... in the order of the video; without it lists the moments.
     /// CLIPFORGE_TEST_BLUR=<strength>, CLIPFORGE_TEST_REPLAY=1: with the replay from the victim's eyes,
-    /// CLIPFORGE_TEST_PHONE=1: with the light copy, CLIPFORGE_TEST_SKINS=1: with the skins picked in the app, CLIPFORGE_TEST_VOICE=team,
+    /// CLIPFORGE_TEST_PHONE=1: with the light copy, CLIPFORGE_TEST_SKINS=1: with the skins picked in the app, CLIPFORGE_TEST_VOICE=team, CLIPFORGE_TEST_ACTORS=enemies:fat,
     /// CLIPFORGE_TEST_REUSE=1: builds the video again out of the last recording, without the game
     #[test]
     #[ignore]
@@ -844,7 +855,11 @@ mod tests {
             clip.fx.hud = hud.into();
             clip.fx.cam_victim = std::env::var("CLIPFORGE_TEST_REPLAY").is_ok();
             clip.fx.voice_tail = false;
+            if let Some((who, look)) = std::env::var("CLIPFORGE_TEST_ACTORS").ok().as_deref().and_then(|a| a.split_once(':')) {
+                (clip.fx.actors_who, clip.fx.actors_look) = (who.into(), look.into());
+            }
             clip.fx.voice_hud = std::env::var("CLIPFORGE_TEST_NO_PLATES").is_err();
+            (clip.fx.light, clip.fx.rain) = (std::env::var("CLIPFORGE_TEST_LIGHT").is_ok(), false);
             clip.voice = std::env::var("CLIPFORGE_TEST_VOICE").unwrap_or(clip.voice);
             clip.merge.on = true;
             clip.phone = std::env::var("CLIPFORGE_TEST_PHONE").is_ok();
